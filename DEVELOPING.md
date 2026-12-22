@@ -123,10 +123,21 @@ Passing no stat addresses every card at once.
 `Service.qml` is a `service`-kind plugin mounted once, no matter how many
 pills are on the bar. The fast path spawns no processes: `/proc/stat`,
 `/proc/meminfo`, `/proc/loadavg`, cpufreq, the thermal sensor, each fan, and
-the GPU's sysfs files are read in-process through `FileView` every 2s.
-`scripts/sysmon-discover` runs every 30s (5s while a card is open) to run `df`
-and to find *where* the thermal sensor, fans, and GPU live, so hardware that
-appears late still gets picked up.
+the GPU's sysfs files are read in-process through `FileView`.
+`scripts/sysmon-discover` runs `df` and finds *where* the thermal sensor, fans,
+and GPU live, so hardware that appears late still gets picked up.
+
+Pills register with `setUser` (their stat, whether their card is open, whether
+their bar is under the lock screen), and a sample reads only what some pill or
+open card shows. How often both run comes from `Model.js`:
+
+| State | Sample | Discovery |
+|-------|--------|-----------|
+| A card is open | 2s | 5s |
+| Bar only | 2s | 30s |
+| Bar only, on battery | 4s | 120s |
+| Bar only, no input for 60s | 15s | 120s |
+| Session locked | stopped | stopped |
 
 ## GPU
 
@@ -147,12 +158,12 @@ appears late still gets picked up.
 - **NVIDIA** has neither, so it gets no reading.
 
 The fdinfo reader runs as one long-lived process, started only while a GPU
-pill is on the bar (pills register with `setGpuUser`). Finding the GPU's
-files means a stat of every open fd on the system, so it does that in full
-every 30s and in between only for processes that appeared since the last
-sample; a new app counts from its next sample. It sees only processes this
-user can read, which on a desktop is nearly all GPU work. It costs about 8ms
-of CPU per 2s sample on a Snapdragon X Elite with ~2500 open fds.
+pill is on the bar, and samples when `Service.qml` writes it a line, so it
+keeps no timer of its own. Finding the GPU's files means reading the link of
+every open fd this user owns, so it does that in full every 30 samples and
+checks for new processes every third; at 2s a new app counts within about 6s.
+It sees only processes this user can read, which on a desktop is nearly all
+GPU work.
 
 The NPU (`amdxdna`, Qualcomm's Hexagon) has no usage counter at all, which is
 why there is no NPU stat.
@@ -166,6 +177,8 @@ reader against fake i915 and xe clients (`SYSMON_PROC_ROOT`,
 `tests/discover-temp` checks the CPU temperature pick and that discovery never
 opens a sensor it does not need: reading a speaker amp's (wsa884x) hwmon
 temperature wakes the amp and its SoundWire bus, and discovery runs every 30s.
+`tests/cadence` checks the sampling intervals and what each pill makes a sample
+read (needs `node`).
 
 ## Editing it
 

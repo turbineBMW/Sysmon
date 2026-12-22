@@ -1,0 +1,41 @@
+#!/bin/bash
+
+# Checks how often Service.qml samples and what each sample reads: an open
+# card stays live on battery and when idle, a locked session reads nothing,
+# and a pill reads only its own stat:
+#
+#   tests/cadence
+
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+
+node - "$here/../Model.js" <<'JS'
+const fs = require("fs")
+const vm = require("vm")
+const Model = {}
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), Model)
+
+let failures = 0
+function check(name, got, want) {
+  const ok = JSON.stringify(got) === JSON.stringify(want)
+  console.log((ok ? "ok   " : "FAIL ") + name + (ok ? "" : `: got ${JSON.stringify(got)}, want ${JSON.stringify(want)}`))
+  if (!ok) failures++
+}
+
+const state = (s) => Object.assign({ locked: false, viewers: 0, idle: false, onBattery: false }, s)
+check("bar on AC", Model.sampleIntervalMs(state({})), 2000)
+check("bar on battery", Model.sampleIntervalMs(state({ onBattery: true })), 4000)
+check("bar while idle", Model.sampleIntervalMs(state({ idle: true })), 15000)
+check("open card on battery and idle", Model.sampleIntervalMs(state({ viewers: 1, onBattery: true, idle: true })), 2000)
+check("locked", Model.sampleIntervalMs(state({ locked: true, viewers: 1 })), 0)
+check("discovery locked", Model.discoverIntervalMs(state({ locked: true })), 0)
+check("discovery with a card open on battery", Model.discoverIntervalMs(state({ viewers: 1, onBattery: true })), 5000)
+
+const needs = Model.sampleNeeds([{ stat: "cpu" }, { stat: "disk" }])
+check("cpu pill alone", [needs.cpu, needs.cpuDetail, needs.memory, needs.temperature, needs.fan, needs.gpu], [true, false, false, false, false, false])
+check("open temperature card reads the fan", Model.sampleNeeds([{ stat: "temperature", open: true }]).fan, true)
+check("open gpu card reads its sensors", Model.sampleNeeds([{ stat: "gpu", open: true }]).gpuDetail, true)
+
+process.exit(failures ? 1 : 0)
+JS

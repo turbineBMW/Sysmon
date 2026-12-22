@@ -52,25 +52,29 @@ Panel {
   onBarChanged: resolveService()
   Component.onCompleted: resolveService()
 
-  // A GPU pill keeps the service's per-client GPU reader running (Intel and
-  // Qualcomm); without one the service never walks /proc for it.
-  property var gpuService: null
+  // Each pill tells the service its stat, whether its card is open, and
+  // whether its bar is under the lock screen, so the service reads only what
+  // some pill or card shows, and nothing while locked. A GPU pill also keeps
+  // the per-client GPU reader (Intel and Qualcomm) running.
+  property var usedService: null
+  readonly property bool sessionLocked: !!bar && bar.sessionLocked === true
 
-  function syncGpuUse() {
-    var on = stat === "gpu" && service !== null && typeof service.setGpuUser === "function"
-    if (gpuService && (!on || gpuService !== service)) {
+  function syncUse() {
+    var on = service !== null && typeof service.setUser === "function"
+    if (usedService && usedService !== service) {
       // The old service may already be gone after a plugin reload.
-      try { gpuService.setGpuUser(root, false) } catch (e) {}
-      gpuService = null
+      try { usedService.setUser(root, null) } catch (e) {}
+      usedService = null
     }
-    if (on && gpuService !== service) {
-      service.setGpuUser(root, true)
-      gpuService = service
-    }
+    if (!on) return
+    service.setUser(root, { "stat": stat, "open": opened, "locked": sessionLocked })
+    usedService = service
   }
 
-  onServiceChanged: syncGpuUse()
-  onStatChanged: syncGpuUse()
+  onServiceChanged: syncUse()
+  onStatChanged: syncUse()
+  onOpenedChanged: syncUse()
+  onSessionLockedChanged: syncUse()
 
   // The service owns the single IPC target and relays by stat name, so
   // `omarchy-shell sysmon toggle memory` reaches exactly one card.
@@ -173,7 +177,7 @@ Panel {
   SequentialAnimation {
     id: phraseSwap
     PropertyAnimation {
-      target: heroStatus; property: "opacity"
+      target: root.heroStatus; property: "opacity"
       to: 0.0; duration: 180; easing.type: Easing.OutQuad
     }
     ScriptAction {
@@ -183,7 +187,7 @@ Panel {
       }
     }
     PropertyAnimation {
-      target: heroStatus; property: "opacity"
+      target: root.heroStatus; property: "opacity"
       to: 1.0; duration: 260; easing.type: Easing.InQuad
     }
   }
@@ -214,16 +218,9 @@ Panel {
   implicitWidth: vertical ? (bar ? bar.barSize : Style.bar.sizeVertical) : slotLength
   implicitHeight: vertical ? slotLength : (bar ? bar.barSize : Style.bar.sizeHorizontal)
 
-  onOpenedChanged: {
-    if (!service) return
-    if (opened) service.addViewer()
-    else service.removeViewer()
-  }
-
   Component.onDestruction: {
-    if (service && opened) service.removeViewer()
-    if (gpuService) {
-      try { gpuService.setGpuUser(root, false) } catch (e) {}
+    if (usedService) {
+      try { usedService.setUser(root, null) } catch (e) {}
     }
   }
 
@@ -347,8 +344,10 @@ Panel {
           visible: root.hasValue && root.ratio > 0
           radius: Math.min(width, height) / 2
           color: root.meterColor
-          width: root.vertical ? Math.max(parent.height, parent.width * root.ratio) : parent.width
-          height: root.vertical ? parent.height : Math.max(parent.width, parent.height * root.ratio)
+          // Whole pixels: a reading that moves the fill less than a pixel
+          // changes nothing, so it starts no glide and redraws no bar.
+          width: root.vertical ? Math.max(parent.height, Math.round(parent.width * root.ratio)) : parent.width
+          height: root.vertical ? parent.height : Math.max(parent.width, Math.round(parent.height * root.ratio))
           x: 0
           y: root.vertical ? 0 : parent.height - height
 
@@ -418,19 +417,25 @@ Panel {
 
   // ---- card ----------------------------------------------------------------
 
+  // The card is built the first time it opens, not at startup: there is one
+  // pill per stat on every monitor, and each card's rows would otherwise
+  // track the service's readings while nobody can see them.
+  readonly property Item heroStatus: panel.loadedContent ? panel.loadedContent.heroStatus : null
+
   KeyboardPanel {
     id: panel
     anchorItem: button
     owner: root
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(360))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(560))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(560))
 
-    PanelKeyCatcher {
+    content: PanelKeyCatcher {
       id: keyCatcher
-      anchors.fill: parent
+      implicitHeight: column.implicitHeight
+      property alias heroStatus: heroStatus
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {

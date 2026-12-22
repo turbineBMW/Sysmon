@@ -224,6 +224,58 @@ function formatRpm(rpm) {
   return rpm + " RPM"
 }
 
+// ---- sampling cadence -------------------------------------------------------
+
+// What one sample reads, from the pills on the bar: `users` holds one
+// {stat, open} per pill. A pill needs its own reading; an open card also needs
+// the detail rows only it shows (load and clock for the CPU, the GPU's
+// sensors, and the fan speed the temperature card lists). Disk usage comes
+// from the slow discovery pass, not the sample.
+function sampleNeeds(users) {
+  var needs = { cpu: false, cpuDetail: false, memory: false, temperature: false, fan: false, gpu: false, gpuDetail: false }
+  var list = users || []
+  for (var i = 0; i < list.length; i++) {
+    var stat = String(list[i].stat || "")
+    var open = !!list[i].open
+    if (stat === "cpu") {
+      needs.cpu = true
+      if (open) needs.cpuDetail = true
+    } else if (stat === "memory") {
+      needs.memory = true
+    } else if (stat === "temperature") {
+      needs.temperature = true
+      if (open) needs.fan = true
+    } else if (stat === "fan") {
+      needs.fan = true
+    } else if (stat === "gpu") {
+      needs.gpu = true
+      if (open) needs.gpuDetail = true
+    }
+  }
+  return needs
+}
+
+// Milliseconds between samples, 0 to stop. `state` is {locked, viewers, idle,
+// onBattery}. Nothing is drawn while the session is locked. An open card stays
+// live whatever the power source; the bar alone can wait longer on battery,
+// and longer still once nobody has touched the machine for a while.
+function sampleIntervalMs(state) {
+  if (state.locked) return 0
+  if (state.viewers > 0) return 2000
+  if (state.idle) return 15000
+  if (state.onBattery) return 4000
+  return 2000
+}
+
+// Milliseconds between discovery passes (a shell, df, and a walk of the
+// thermal zones), 0 to stop. Disk usage moves slowly, so the bar can wait.
+function discoverIntervalMs(state) {
+  if (state.locked) return 0
+  if (state.viewers > 0) return 5000
+  if (state.idle || state.onBattery) return 120000
+  return 30000
+}
+
 // The bar meter has no room for a number, so the tooltip carries it.
 function shortValue(stat, service, mount) {
   switch (String(stat)) {

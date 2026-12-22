@@ -30,6 +30,7 @@ Item {
   property int cpuPercent: -1
   property var cpuCores: []
   property real cpuFrequencyMhz: -1
+  property real cpuPowerW: -1
   property real loadOne: -1
   property real loadFive: -1
   property real loadFifteen: -1
@@ -185,6 +186,7 @@ Item {
     if (needs.cpuDetail) {
       sampleLoad(readText(loadFile))
       sampleFrequency()
+      sampleCpuPower()
     }
 
     if (needs.memory) sampleMem(readText(memFile))
@@ -385,6 +387,16 @@ Item {
     cpuFrequencyMhz = !isNaN(mhz) && mhz > 0 ? Math.round(mhz) : -1
   }
 
+  // Binary, so data() rather than text().
+  function sampleCpuPower() {
+    if (cpuPowerPath.length === 0) {
+      cpuPowerW = -1
+      return
+    }
+    cpuPowerFile.reload()
+    cpuPowerW = Model.corePowerWatts(cpuPowerFile.data())
+  }
+
   // millidegrees -> °C, with a sanity window that rejects placeholder values.
   function parseMilliC(text) {
     var v = parseInt(String(text || "").trim())
@@ -401,6 +413,7 @@ Item {
   // ---- sysfs sources picked by the slow poll's discovery pass --------------
 
   property var fanSources: [] // [{path, label}]
+  property string cpuPowerPath: "" // an AMD APU's gpu_metrics table
 
   property string gpuDevice: ""
   property string gpuCard: ""
@@ -418,6 +431,7 @@ Item {
   function applySlow(text) {
     var lines = String(text || "").trim().split(/\n+/)
     var nextTemp = ""
+    var nextCpuPower = ""
     var nextFans = []
     var nextDisks = []
     var nextGpu = { "device": "", "card": "", "driver": "", "source": "", "temp": "", "power": "", "clock": "", "unit": "hz", "powerLabel": "", "energy": "", "energyRange": 0, "memTotal": -1 }
@@ -425,6 +439,8 @@ Item {
       var tokens = lines[i].trim().split(/\s+/)
       if (tokens[0] === "temp" && tokens.length >= 2) {
         nextTemp = tokens[1]
+      } else if (tokens[0] === "cpupower" && tokens.length >= 2) {
+        nextCpuPower = tokens[1]
       } else if (tokens[0] === "fan" && tokens.length >= 3) {
         nextFans.push({ "path": tokens[1], "label": tokens.slice(2).join(" ") })
       } else if (tokens[0] === "diskfs" && tokens.length >= 7) {
@@ -456,6 +472,7 @@ Item {
       }
     }
     tempPath = nextTemp
+    cpuPowerPath = nextCpuPower
     // Only rebuild the fan readers when the hardware actually changed.
     if (JSON.stringify(nextFans) !== JSON.stringify(fanSources)) fanSources = nextFans
     disks = nextDisks
@@ -526,6 +543,7 @@ Item {
     printErrors: false
   }
   FileView { id: cpuInfoFile; path: "/proc/cpuinfo"; blockAllReads: true; printErrors: false }
+  FileView { id: cpuPowerFile; path: root.cpuPowerPath; blockAllReads: true; printErrors: false }
   FileView { id: tempFile; path: root.tempPath; blockAllReads: true; printErrors: false }
 
   FileView { id: gpuBusyFile; path: root.gpuFile("gpu_busy_percent"); blockAllReads: true; printErrors: false }

@@ -578,7 +578,18 @@ Panel {
               width: (parent.width - parent.spacing) / 2
               spacing: Style.spacing.labelGap
               InfoPair { label: "Frequency"; value: root.service ? Model.formatMhz(root.service.cpuFrequencyMhz) : "—" }
-              InfoPair { label: "Cores"; value: root.service && root.service.cpuCores.length > 0 ? String(root.service.cpuCores.length) : "—" }
+              // The cores alone, not the package. Where nothing reports that,
+              // the row falls back to the core count.
+              InfoPair {
+                visible: !!root.service && root.service.cpuPowerPath.length > 0
+                label: "Power"
+                value: root.service ? Model.formatWatts(root.service.cpuPowerW) : "—"
+              }
+              InfoPair {
+                visible: !root.service || root.service.cpuPowerPath.length === 0
+                label: "Cores"
+                value: root.service && root.service.cpuCores.length > 0 ? String(root.service.cpuCores.length) : "—"
+              }
             }
 
             Column {

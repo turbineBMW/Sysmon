@@ -1,186 +1,367 @@
-#!/bin/bash
+#!/usr/bin/env python3
+"""GPU load for drivers without a busy-percent file (i915, xe, msm).
 
-# GPU load for drivers without a busy-percent file (i915, xe, msm), from the
-# per-client counters DRM publishes in /proc/<pid>/fdinfo. Service.qml starts
-# it once and reads one line per interval:
-#
-#   <busy %> <video %>
-#
-# with -1 for a figure the driver does not report. Busy is the busiest
-# non-video engine (render, compute, copy) and video is the busiest video
-# engine, so a playing video does not read as GPU load, the same split
-# amdgpu's gpu_busy_percent / vcn_busy_percent makes.
-#
-#   sysmon-gpu-busy <device dir> [interval seconds]
-#
-# <device dir> is the card's /sys/class/drm/cardN/device; its drm/ directory
-# names the card and render nodes whose open files count. Only processes this
-# user can read are visible, which on a desktop is nearly all GPU work.
-#
-# Counters, per the kernel's drm-usage-stats:
-#   drm-engine-<e>: <ns> ns             busy time (i915, msm, amdgpu, ...)
-#   drm-cycles-<e> / drm-total-cycles-<e>  busy and elapsed GPU cycles (xe)
-#   drm-engine-capacity-<e>: <n>        engines of that class (default 1)
-#
-# SYSMON_PROC_ROOT and SYSMON_DEV_ROOT point it at a fixture for testing.
+Reads per-client counters DRM publishes in /proc/<pid>/fdinfo. Service.qml
+starts it once and reads one line per sample:
 
-set -u
-# Byte-order globbing: locale collation of ~600 /proc entries costs more than
-# the rest of a sample.
-export LC_ALL=C
+  <busy %> <video %>
 
-device=${1:?usage: sysmon-gpu-busy <device dir> [interval seconds]}
-interval=${2:-2}
-proc_root=${SYSMON_PROC_ROOT:-/proc}
-dev_root=${SYSMON_DEV_ROOT:-/dev}
+with -1 for a figure the driver does not report. Busy is the busiest
+non-video engine (render, compute, copy) and video is the busiest video
+engine, so a playing video does not read as GPU load, the same split
+amdgpu's gpu_busy_percent / vcn_busy_percent makes.
 
-nodes=()
-for n in "$device"/drm/card[0-9]* "$device"/drm/renderD[0-9]*; do
-  [ -e "$n" ] && nodes+=("$dev_root/dri/${n##*/}")
-done
-[ ${#nodes[@]} -gt 0 ] || { echo "sysmon-gpu-busy: no DRM nodes under $device" >&2; exit 1; }
+  sysmon-gpu-busy <device dir> [interval seconds | stdin]
 
-is_video() {
-  case $1 in
-    video|video-enhance|vcs|vecs|dec|enc|enc_1|jpeg|vcn|vpe) return 0 ;;
-  esac
-  return 1
-}
+<device dir> is the card's /sys/class/drm/cardN/device; its drm/ directory
+names the card and render nodes whose open files count. Only processes this
+user can read are visible, which on a desktop is nearly all GPU work.
 
-declare -A prev_ns prev_cyc prev_tot known_pids
-pid_list=
-files=()        # fdinfo of every fd open on this GPU, from the last scan
-prev_time=
-tick=0
-# Finding the GPU's fds means a stat of every open fd on the system (~13 ms
-# for ~2500 fds, against ~2 ms for the rest of a sample). Between full
-# rescans only processes that appeared since the last tick are searched, so a
-# new app counts from its next tick; the rescan, every 30 s at the default
-# interval, catches an old process that opens the GPU later.
-rescan_every=15
+When the second argument is "stdin" (or 0), the helper keeps no timer of its
+own and samples whenever a line arrives on stdin (coalescing wakeups with
+Service.qml's fastPoll, and exiting immediately on EOF).
 
-scan() {
-  local p fd n
-  for p in "$@"; do
-    for fd in "$p"/fd/*; do
-      for n in "${nodes[@]}"; do
-        [[ $fd -ef $n ]] || continue
-        files+=("$p/fdinfo/${fd##*/}")
-        break
-      done
-    done
-  done
-}
+SYSMON_PROC_ROOT and SYSMON_DEV_ROOT point it at a fixture for testing.
+"""
 
-sample() {
-  local -A seen=() cur_ns=() cur_cyc=() cur_tot=() cap=()
-  local -a pids=("$proc_root"/[0-9]*) fresh=()
-  local f p line key value id engine first=
-  local -a lines
+import os
+import signal
+import sys
+import time
 
-  if (( tick++ % rescan_every == 0 )); then
-    files=()
-    scan "${pids[@]}"
-  elif [[ ${pids[*]} != "$pid_list" ]]; then
-    for p in "${pids[@]}"; do [[ -n ${known_pids[$p]:-} ]] || fresh+=("$p"); done
-    (( ${#fresh[@]} )) && scan "${fresh[@]}"
-  fi
-  if [[ ${pids[*]} != "$pid_list" ]]; then
-    pid_list=${pids[*]}
-    known_pids=()
-    for p in "${pids[@]}"; do known_pids[$p]=1; done
-  fi
+VIDEO_ENGINES = frozenset({
+    "video", "video-enhance", "vcs", "vecs", "dec", "enc", "enc_1", "jpeg", "vcn", "vpe",
+})
+NEW_PID_EVERY = 3   # check /proc for newly launched PIDs every 6s at 2s cadence
+RESCAN_EVERY = 30   # full rescan every 60s at 2s cadence
 
-  # mapfile, not a read loop: it is ~8x cheaper on these small files.
-  for f in "${files[@]}"; do
-    id=
-    mapfile -t lines 2>/dev/null < "$f" || continue
-    for line in "${lines[@]}"; do
-      # Split only the lines used; memory and name lines fall through.
-      case $line in
-        drm-client-id:*|drm-engine-*|drm-cycles-*|drm-total-cycles-*) ;;
-        *) continue ;;
-      esac
-      key=${line%%:*}
-      value=${line#*:}
-      value=${value#"${value%%[![:space:]]*}"}
-      value=${value%%[[:space:]]*}
-      case $key in
-        # DRM prints the client id before any driver stats. One client can
-        # sit behind several fds (dup, fork); count it once.
-        drm-client-id)
-          [[ -n ${seen[$value]:-} ]] && break
-          id=$value
-          seen[$id]=1 ;;
-        drm-engine-capacity-*) cap[${key#drm-engine-capacity-}]=$value ;;
-        drm-engine-*) [[ -n $id ]] && cur_ns[$id/${key#drm-engine-}]=$value ;;
-        drm-total-cycles-*) [[ -n $id ]] && cur_tot[$id/${key#drm-total-cycles-}]=$value ;;
-        drm-cycles-*) [[ -n $id ]] && cur_cyc[$id/${key#drm-cycles-}]=$value ;;
-      esac
-    done
-  done
 
-  local now=${EPOCHREALTIME//[!0-9]/}
-  local -A util=()
-  local d t c u
-  if [[ -n $prev_time ]]; then
-    local wall=$(( (now - prev_time) * 1000 ))  # microseconds -> ns
-    # Engine time: a client's share is the busy nanoseconds this window.
-    for key in "${!cur_ns[@]}"; do
-      [[ -n ${cur_tot[$key]:-} ]] && continue   # cycles are the better source
-      [[ -n ${prev_ns[$key]:-} ]] || continue   # new client: no window yet
-      d=$(( cur_ns[$key] - prev_ns[$key] ))
-      (( d > 0 && wall > 0 )) || continue
-      engine=${key#*/}
-      util[$engine]=$(( ${util[$engine]:-0} + d * 10000 / wall ))
-    done
-    # Cycles: busy cycles over the GPU cycles that elapsed for that client.
-    for key in "${!cur_cyc[@]}"; do
-      [[ -n ${cur_tot[$key]:-} && -n ${prev_cyc[$key]:-} && -n ${prev_tot[$key]:-} ]] || continue
-      d=$(( cur_cyc[$key] - prev_cyc[$key] ))
-      t=$(( cur_tot[$key] - prev_tot[$key] ))
-      (( d > 0 && t > 0 )) || continue
-      engine=${key#*/}
-      util[$engine]=$(( ${util[$engine]:-0} + d * 10000 / t ))
-    done
-  fi
+def discover_nodes(device_dir, dev_root):
+    drm_dir = os.path.join(device_dir, "drm")
+    targets = set()
+    try:
+        entries = os.listdir(drm_dir)
+    except OSError:
+        return targets
+    for name in entries:
+        if not (name.startswith("card") or name.startswith("renderD")):
+            continue
+        suffix = name[4:] if name.startswith("card") else name[7:]
+        if not suffix.isdigit():
+            continue
+        node_path = os.path.join(dev_root, "dri", name)
+        if os.path.exists(node_path):
+            targets.add(node_path)
+            targets.add(os.path.realpath(node_path))
+    return targets
 
-  prev_ns=() prev_cyc=() prev_tot=()
-  for key in "${!cur_ns[@]}"; do prev_ns[$key]=${cur_ns[$key]}; done
-  for key in "${!cur_cyc[@]}"; do prev_cyc[$key]=${cur_cyc[$key]}; done
-  for key in "${!cur_tot[@]}"; do prev_tot[$key]=${cur_tot[$key]}; done
-  [[ -n $prev_time ]] || first=1
-  prev_time=$now
 
-  # Engines the driver lists, even idle ones, so an idle GPU reads 0, not -1.
-  local busy=-1 video=-1
-  for key in "${!cur_ns[@]}" "${!cur_cyc[@]}"; do
-    engine=${key#*/}
-    if is_video "$engine"; then video=0; else busy=0; fi
-  done
-  [[ -n $first ]] && return 1
+def read_client_id(fdinfo_path):
+    try:
+        with open(fdinfo_path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("drm-client-id:"):
+                    return line.split(":", 1)[1].strip().split()[0]
+    except (OSError, IndexError):
+        pass
+    return None
 
-  for engine in "${!util[@]}"; do
-    c=${cap[$engine]:-1}
-    (( c > 0 )) || c=1
-    u=$(( (util[$engine] / c + 50) / 100 ))   # hundredths of a percent -> %
-    (( u > 100 )) && u=100
-    if is_video "$engine"; then
-      (( u > video )) && video=$u
-    else
-      (( u > busy )) && busy=$u
-    fi
-  done
-  echo "$busy $video"
-}
 
-# read -t on a pipe nobody writes to is a sleep without a process per tick.
-exec {pause}<> <(:)
-parent=$PPID
-sample > /dev/null
-while :; do
-  read -rt "$interval" -u "$pause"
-  # Quit with the shell, even if it went without closing the pipe.
-  kill -0 "$parent" 2>/dev/null || exit 0
-  sample || true
-done
+def read_last_pid(loadavg_path):
+    try:
+        with open(loadavg_path, "r", encoding="ascii", errors="ignore") as f:
+            parts = f.read().split()
+            return parts[4] if len(parts) >= 5 else None
+    except OSError:
+        return None
+
+
+class GpuSampler:
+    def __init__(self, proc_root, node_targets):
+        self.proc_root = proc_root
+        self.loadavg_path = "/proc/loadavg" if proc_root == "/proc" else None
+        self.node_targets = node_targets
+        self.my_uid = os.getuid()
+        self.filter_uid = self.my_uid != 0
+
+        self.seen_pids = set()
+        self.last_pid_token = None
+        # client_id -> list of (pid, fdinfo_path); first entry is read, others are backups
+        self.client_fds = {}
+        # (pid, fd_name) -> client_id, avoids re-reading fdinfo during periodic rescans
+        self.fd_client = {}
+        self.pid_clients = {}
+
+        self.prev_ns = {}
+        self.prev_cyc = {}
+        self.prev_tot = {}
+        self.prev_time = None
+        self.tick = 0
+        self.force_rescan = False
+
+    def _drop_pid(self, pid):
+        cids = self.pid_clients.pop(pid, None)
+        if not cids:
+            return
+        for cid in cids:
+            entries = self.client_fds.get(cid)
+            if not entries:
+                continue
+            entries[:] = [e for e in entries if e[0] != pid]
+            if not entries:
+                del self.client_fds[cid]
+        for key in [k for k in self.fd_client if k[0] == pid]:
+            del self.fd_client[key]
+
+    def _scan_pids(self, pids, prev_fd_client=None):
+        proc_root = self.proc_root
+        node_targets = self.node_targets
+        filter_uid = self.filter_uid
+        my_uid = self.my_uid
+
+        for pid in pids:
+            pdir = f"{proc_root}/{pid}"
+            if filter_uid:
+                try:
+                    if os.stat(pdir).st_uid != my_uid:
+                        continue
+                except OSError:
+                    continue
+            fddir = f"{pdir}/fd"
+            try:
+                with os.scandir(fddir) as it:
+                    for fd in it:
+                        try:
+                            target = os.readlink(fd.path)
+                        except OSError:
+                            continue
+                        if target not in node_targets:
+                            continue
+                        fip = f"{pdir}/fdinfo/{fd.name}"
+                        cid = prev_fd_client.get((pid, fd.name)) if prev_fd_client else None
+                        if cid is None:
+                            cid = read_client_id(fip)
+                        if cid is None:
+                            continue
+                        self.fd_client[(pid, fd.name)] = cid
+                        entries = self.client_fds.setdefault(cid, [])
+                        entry = (pid, fip)
+                        if entry not in entries:
+                            entries.append(entry)
+                        self.pid_clients.setdefault(pid, set()).add(cid)
+            except OSError:
+                pass
+
+    def _refresh_clients(self):
+        tick = self.tick
+        self.tick += 1
+        do_full = self.force_rescan or (tick % RESCAN_EVERY == 0)
+        self.force_rescan = False
+
+        if not do_full:
+            if tick % NEW_PID_EVERY != 0:
+                return
+            if self.loadavg_path is not None:
+                token = read_last_pid(self.loadavg_path)
+                if token is not None and token == self.last_pid_token:
+                    return
+                self.last_pid_token = token
+
+        try:
+            cur_pids = {
+                e.name for e in os.scandir(self.proc_root)
+                if e.name[0].isdigit() and e.name.isdigit()
+            }
+        except OSError:
+            return
+
+        if do_full:
+            if self.loadavg_path is not None:
+                self.last_pid_token = read_last_pid(self.loadavg_path)
+            prev_fd_client = self.fd_client
+            self.client_fds = {}
+            self.pid_clients = {}
+            self.fd_client = {}
+            self._scan_pids(cur_pids, prev_fd_client=prev_fd_client)
+        else:
+            for pid in self.seen_pids - cur_pids:
+                self._drop_pid(pid)
+            fresh = cur_pids - self.seen_pids
+            if fresh:
+                self._scan_pids(fresh)
+
+        self.seen_pids = cur_pids
+
+    def sample(self):
+        self._refresh_clients()
+
+        seen_cids = set()
+        cur_ns = {}
+        cur_cyc = {}
+        cur_tot = {}
+        cap = {}
+
+        for expected_cid, entries in list(self.client_fds.items()):
+            txt = None
+            stale = []
+            for idx, (pid, fip) in enumerate(entries):
+                try:
+                    with open(fip, "r", encoding="utf-8", errors="replace") as f:
+                        txt = f.read()
+                    if "drm-client-id:" not in txt:
+                        stale.append((pid, fip))
+                        txt = None
+                        continue
+                    if idx > 0:
+                        entries[0], entries[idx] = entries[idx], entries[0]
+                    break
+                except OSError:
+                    stale.append((pid, fip))
+            if stale:
+                stale_set = set(stale)
+                entries[:] = [e for e in entries if e not in stale_set]
+                if not entries:
+                    self.client_fds.pop(expected_cid, None)
+            if txt is None:
+                continue
+
+            cid = ""
+            for line in txt.splitlines():
+                if not line.startswith("drm-"):
+                    continue
+                key, sep, val = line.partition(":")
+                if not sep:
+                    continue
+                val = val.strip()
+                if key == "drm-client-id":
+                    v = val.split()[0] if val else ""
+                    if not v or v in seen_cids:
+                        cid = ""
+                        break
+                    cid = v
+                    seen_cids.add(cid)
+                    if cid != expected_cid:
+                        self.force_rescan = True
+                elif key.startswith("drm-engine-capacity-"):
+                    parts = val.split()
+                    if parts and parts[0].isdigit():
+                        cap[key[20:]] = int(parts[0])
+                elif key.startswith("drm-engine-"):
+                    if cid:
+                        parts = val.split()
+                        if parts and parts[0].isdigit():
+                            cur_ns[(cid, key[11:])] = int(parts[0])
+                elif key.startswith("drm-total-cycles-"):
+                    if cid:
+                        parts = val.split()
+                        if parts and parts[0].isdigit():
+                            cur_tot[(cid, key[17:])] = int(parts[0])
+                elif key.startswith("drm-cycles-"):
+                    if cid:
+                        parts = val.split()
+                        if parts and parts[0].isdigit():
+                            cur_cyc[(cid, key[11:])] = int(parts[0])
+
+        now = time.monotonic_ns()
+        util = {}
+        if self.prev_time is not None:
+            wall = now - self.prev_time
+            for key, val in cur_ns.items():
+                if key in cur_tot:
+                    continue
+                prev = self.prev_ns.get(key)
+                if prev is None:
+                    continue
+                d = val - prev
+                if d > 0 and wall > 0:
+                    eng = key[1]
+                    util[eng] = util.get(eng, 0) + (d * 10000 // wall)
+            for key, val in cur_cyc.items():
+                tot_now = cur_tot.get(key)
+                prev_c = self.prev_cyc.get(key)
+                prev_t = self.prev_tot.get(key)
+                if tot_now is None or prev_c is None or prev_t is None:
+                    continue
+                d = val - prev_c
+                t = tot_now - prev_t
+                if d > 0 and t > 0:
+                    eng = key[1]
+                    util[eng] = util.get(eng, 0) + (d * 10000 // t)
+
+        first = self.prev_time is None
+        self.prev_ns = cur_ns
+        self.prev_cyc = cur_cyc
+        self.prev_tot = cur_tot
+        self.prev_time = now
+
+        if first:
+            return None
+
+        busy = -1
+        video = -1
+        for _, eng in set(cur_ns) | set(cur_cyc):
+            if eng in VIDEO_ENGINES:
+                video = 0
+            else:
+                busy = 0
+
+        for eng, u100 in util.items():
+            c = cap.get(eng, 1)
+            if c <= 0:
+                c = 1
+            u = (u100 // c + 50) // 100
+            if u > 100:
+                u = 100
+            if eng in VIDEO_ENGINES:
+                if u > video:
+                    video = u
+            else:
+                if u > busy:
+                    busy = u
+
+        return f"{busy} {video}"
+
+
+def main():
+    if len(sys.argv) < 2:
+        print("usage: sysmon-gpu-busy <device dir> [interval seconds | stdin]", file=sys.stderr)
+        sys.exit(2)
+
+    device = sys.argv[1]
+    arg2 = sys.argv[2] if len(sys.argv) > 2 else "2"
+    stdin_mode = arg2 in ("stdin", "0")
+    interval = 0.0 if stdin_mode else float(arg2)
+
+    proc_root = os.environ.get("SYSMON_PROC_ROOT", "/proc")
+    dev_root = os.environ.get("SYSMON_DEV_ROOT", "/dev")
+
+    nodes = discover_nodes(device, dev_root)
+    if not nodes:
+        print(f"sysmon-gpu-busy: no DRM nodes under {device}", file=sys.stderr)
+        sys.exit(1)
+
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))
+
+    parent = os.getppid()
+    sampler = GpuSampler(proc_root, nodes)
+    sampler.sample()  # baseline snapshot
+
+    if stdin_mode:
+        for _line in sys.stdin:
+            out = sampler.sample()
+            if out is not None:
+                print(out, flush=True)
+    else:
+        while True:
+            time.sleep(interval)
+            if os.getppid() != parent:
+                return
+            out = sampler.sample()
+            if out is not None:
+                print(out, flush=True)
+
+
+if __name__ == "__main__":
+    main()

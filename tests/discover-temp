@@ -44,6 +44,16 @@ value "$s/hwmon/hwmon1/temp1_label" "Package id 0"
 value "$s/hwmon/hwmon1/temp1_input" 52000
 check intel "temp SYS/class/hwmon/hwmon1/temp1_input"
 
+# A missing label must clear the previous one. The first input is invalid,
+# the second has no label, and the mixed-case package label wins.
+s=$root/labels/sys/class/hwmon/hwmon0
+value "$s/temp1_label" "Package id 0"
+value "$s/temp1_input" 0
+trap_sensor "$s/temp2_input"
+value "$s/temp3_label" "CpU PaCkAgE"
+printf 44000 > "$s/temp3_input"
+check labels "temp SYS/class/hwmon/hwmon0/temp3_input"
+
 # Snapdragon: a CPU thermal zone wins; neither speaker amp is opened.
 s=$root/snapdragon/sys/class
 for n in 0 1; do

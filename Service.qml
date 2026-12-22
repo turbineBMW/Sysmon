@@ -1,13 +1,18 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
+import Quickshell.Services.UPower
+import Quickshell.Wayland
+import "Model.js" as Model
 
 // One sampler for every system-monitor pill on the bar. Each bar widget is an
 // independent instance, but they all read these properties, so /proc is walked
 // once per tick no matter how many pills are showing.
 //
 // The fast path spawns no processes: /proc and /sys are read in-process via
-// FileView on one repeating timer. A slow shell poll covers what genuinely
+// FileView on one repeating timer, and only the files a pill on the bar or an
+// open card shows. The timer slows on battery and when nobody has touched the
+// machine for a minute, and stops while the session is locked. A slow shell poll covers what genuinely
 // needs a process (df) and doubles as discovery of which sysfs files the
 // sampler should read — the thermal sensor, every hwmon fan, and the GPU — so hardware
 // that appears late still gets found.
@@ -64,22 +69,74 @@ Item {
   property real gpuPowerW: -1
   property real gpuClockMhz: -1
 
-  // Rolling last-60-samples history, always accumulated so a card's graph is
-  // pre-warmed the moment it opens.
-  property var cpuHistory: []
-  property var memHistory: []
-  property var gpuHistory: []
+  // ---- who is looking ---------------------------------------------------------
 
-  // ---- viewer-driven cadence ----------------------------------------------
+  // Every pill registers itself with setUser(): its stat, whether its card is
+  // open, and whether its bar sits under the lock screen. Pills register
+  // rather than bump counters, so a pill whose stat changes, or that registers
+  // twice, cannot leave the totals wrong. sample() reads only what `needs`
+  // asks for.
+  property var _users: [] // [{widget, stat, open, locked}]
 
-  // Cards call addViewer()/removeViewer() while open. df is the only cost here
-  // and it is cheap, but 30s is plenty when nobody is looking at it.
-  property int viewers: 0
+  function setUser(widget, entry) {
+    var next = _users.filter(function(u) { return u.widget !== widget })
+    if (entry) next.push({ "widget": widget, "stat": String(entry.stat || ""), "open": !!entry.open, "locked": !!entry.locked })
+    _users = next
+  }
 
-  function addViewer() { viewers = viewers + 1 }
-  function removeViewer() { viewers = Math.max(0, viewers - 1) }
+  readonly property var needs: Model.sampleNeeds(_users)
+  readonly property bool hasUsers: _users.length > 0
+  readonly property int viewers: _users.filter(function(u) { return u.open }).length
+  readonly property bool sessionLocked: _users.length > 0 && _users.every(function(u) { return u.locked })
 
-  onViewersChanged: if (viewers > 0) slowPoll.restart()
+  // An IdleMonitor is a Wayland idle notification, not a poll. Inhibitors
+  // count, so a playing video keeps the bar at its usual pace.
+  IdleMonitor {
+    id: idleWatch
+    enabled: root.hasUsers
+    timeout: 60
+    respectInhibitors: true
+  }
+
+  readonly property var cadence: ({
+    "locked": root.sessionLocked,
+    "viewers": root.viewers,
+    "idle": idleWatch.isIdle,
+    "onBattery": UPower.onBattery
+  })
+  readonly property int sampleMs: Model.sampleIntervalMs(cadence)
+  readonly property int discoverMs: Model.discoverIntervalMs(cadence)
+
+  onViewersChanged: if (viewers > 0 && discoverMs > 0) slowPoll.restart()
+  onNeedsChanged: Qt.callLater(root.applyNeeds)
+
+  // After a pause, the first /proc/stat delta would average the whole time
+  // away, so start over with a fresh snapshot and a quick second one.
+  onSampleMsChanged: {
+    if (sampleMs === 0) {
+      _prevCpu = null
+    } else if (_prevCpu === null && needs.cpu) {
+      sample()
+      primeTimer.start()
+    }
+  }
+
+  // A stat just gained a pill or a card: fill in what it shows now rather
+  // than a full interval later. Nothing here takes a delta, so it cannot
+  // skew the next sample.
+  function applyNeeds() {
+    // Queued with Qt.callLater, so it can land while the service is being
+    // torn down (plugin reload, shell exit), when its functions are gone.
+    if (typeof syncGpuBusy !== "function") return
+    syncGpuBusy()
+    if (sampleMs === 0) return
+    if (needs.cpu && _prevCpu === null) {
+      sampleCpu(readText(statFile))
+      primeTimer.start()
+    }
+    if (needs.cpuDetail) cpuCores = _cores
+    sampleExtras()
+  }
 
   // ---- card IPC ------------------------------------------------------------
 
@@ -107,22 +164,41 @@ Item {
 
   readonly property string discoverScript: String(Qt.resolvedUrl("scripts/sysmon-discover")).replace(/^file:\/\//, "")
 
-  function sample() {
-    statFile.reload()
-    sampleCpu(statFile.text())
-    memFile.reload()
-    sampleMem(memFile.text())
-    loadFile.reload()
-    sampleLoad(loadFile.text())
-    sampleFrequency()
+  function readText(view) {
+    view.reload()
+    return view.text()
+  }
 
-    if (tempPath.length > 0) {
-      tempFile.reload()
-      tempC = parseMilliC(tempFile.text())
+  function sample() {
+    if (needs.cpu) {
+      sampleCpu(readText(statFile))
     } else {
-      tempC = -1
+      _prevCpu = null
+      cpuPercent = -1
+    }
+    sampleGpu()
+    sampleExtras()
+  }
+
+  // Everything that is a reading rather than a delta.
+  function sampleExtras() {
+    if (needs.cpuDetail) {
+      sampleLoad(readText(loadFile))
+      sampleFrequency()
     }
 
+    if (needs.memory) sampleMem(readText(memFile))
+
+    if (needs.temperature && tempPath.length > 0) tempC = parseMilliC(readText(tempFile))
+    else tempC = -1
+
+    if (needs.fan) sampleFans()
+    else fanRpm = -1
+
+    if (needs.gpuDetail) sampleGpuDetail()
+  }
+
+  function sampleFans() {
     _fanReadings = ({})
     fanSample()
     var nextFans = []
@@ -135,14 +211,9 @@ Item {
     }
     // Every fan reading at zero is still a reading: report 0, not "no data".
     if (firstRpm < 0 && nextFans.length > 0) firstRpm = 0
-    fans = nextFans
+    // A new array would rebuild the card's fan rows even when nothing moved.
+    if (JSON.stringify(nextFans) !== JSON.stringify(fans)) fans = nextFans
     fanRpm = firstRpm
-
-    sampleGpu()
-
-    cpuHistory = pushHistory(cpuHistory, cpuPercent)
-    memHistory = pushHistory(memHistory, memPercent)
-    gpuHistory = pushHistory(gpuHistory, gpuPercent)
   }
 
   // Every GPU file is a single number. A file the driver lacks reads empty,
@@ -154,7 +225,7 @@ Item {
   }
 
   function sampleGpu() {
-    if (gpuDevice.length === 0 || (gpuSource === "fdinfo" && !gpuBusyProc.running)) {
+    if (!needs.gpu || gpuDevice.length === 0 || (gpuSource === "fdinfo" && !gpuBusyProc.running)) {
       gpuPercent = -1
       gpuVideoPercent = -1
       gpuVramUsed = -1
@@ -169,21 +240,30 @@ Item {
     if (gpuSource === "sysfs") {
       var busy = readNumber(gpuBusyFile)
       gpuPercent = busy >= 0 ? Math.round(Math.min(100, busy)) : -1
-      var video = readNumber(gpuVideoFile)
-      gpuVideoPercent = video >= 0 ? Math.round(Math.min(100, video)) : -1
-      gpuVramUsed = readNumber(gpuVramUsedFile)
-      gpuVramTotal = readNumber(gpuVramTotalFile)
-      gpuGttUsed = readNumber(gpuGttUsedFile)
-      gpuGttTotal = readNumber(gpuGttTotalFile)
     } else {
-      // gpuBusyProc's latest line; these GPUs share system memory and
-      // report no totals.
+      // gpuBusyProc's latest line. Trigger the next sample on fastPoll so
+      // helper wakeups coalesce with the shell's own timer.
       gpuPercent = _fdinfoBusy
       gpuVideoPercent = _fdinfoVideo
       gpuVramUsed = -1
       gpuVramTotal = -1
       gpuGttUsed = -1
       gpuGttTotal = -1
+      gpuBusyProc.write("\n")
+    }
+  }
+
+  // The rows only the GPU card shows. amdgpu's video and memory files are
+  // card-only too; fdinfo's video figure arrives with the busy line for free.
+  function sampleGpuDetail() {
+    if (gpuDevice.length === 0) return
+    if (gpuSource === "sysfs") {
+      var video = readNumber(gpuVideoFile)
+      gpuVideoPercent = video >= 0 ? Math.round(Math.min(100, video)) : -1
+      gpuVramUsed = readNumber(gpuVramUsedFile)
+      gpuVramTotal = readNumber(gpuVramTotalFile)
+      gpuGttUsed = readNumber(gpuGttUsedFile)
+      gpuGttTotal = readNumber(gpuGttTotalFile)
     }
 
     if (gpuTempPath.length > 0) {
@@ -200,6 +280,10 @@ Item {
     if (gpuClockUnit === "mhz") gpuClockMhz = clock >= 0 ? Math.round(clock) : -1
     else gpuClockMhz = clock > 0 ? Math.round(clock / 1e6) : -1
   }
+
+  // The latest per-core figures. Published to cpuCores only while the CPU
+  // card is open: a new array rebuilds every core row.
+  property var _cores: []
 
   function sampleCpu(text) {
     var lines = String(text || "").split("\n")
@@ -231,7 +315,8 @@ Item {
       else cores.push(pct)
     }
     cpuPercent = agg
-    cpuCores = cores
+    _cores = cores
+    if (needs.cpuDetail) cpuCores = cores
   }
 
   function sampleMem(text) {
@@ -288,13 +373,6 @@ Item {
   function parseCount(text) {
     var v = parseInt(String(text || "").trim())
     return isNaN(v) ? -1 : v
-  }
-
-  // Append one sample, keeping the last 60; unavailable (-1) plots as 0.
-  function pushHistory(arr, value) {
-    var next = (arr || []).slice(-59)
-    next.push(value < 0 ? 0 : value)
-    return next
   }
 
   // ---- sysfs sources picked by the slow poll's discovery pass --------------
@@ -369,19 +447,9 @@ Item {
   // ---- fdinfo GPU reader ---------------------------------------------------
 
   // Adding up per-client GPU time means walking every process's open files,
-  // so the reader only runs while a GPU pill is on the bar. Pills register
-  // themselves rather than bump a counter, so a pill whose stat changes, or
-  // that registers twice, cannot leave the count wrong.
-  property var _gpuUsers: []
-  readonly property bool gpuWanted: _gpuUsers.length > 0
-
-  function setGpuUser(widget, on) {
-    var i = _gpuUsers.indexOf(widget)
-    if (on && i === -1) _gpuUsers = _gpuUsers.concat([widget])
-    else if (!on && i !== -1) _gpuUsers = _gpuUsers.filter(function(w) { return w !== widget })
-  }
-
-  onGpuWantedChanged: syncGpuBusy()
+  // so the reader only runs while a GPU pill is on the bar, and it samples
+  // only when fastPoll writes it a line, so it sleeps while sampling does.
+  readonly property bool gpuWanted: needs.gpu
 
   property int _fdinfoBusy: -1
   property int _fdinfoVideo: -1
@@ -403,7 +471,7 @@ Item {
       _gpuBusyDevice = gpuDevice
       _fdinfoBusy = -1
       _fdinfoVideo = -1
-      gpuBusyProc.command = ["bash", gpuBusyScript, gpuDevice, String(fastPoll.interval / 1000)]
+      gpuBusyProc.command = ["python3", gpuBusyScript, gpuDevice, "stdin"]
       gpuBusyProc.running = true
     }
   }
@@ -460,6 +528,7 @@ Item {
 
   Process {
     id: gpuBusyProc
+    stdinEnabled: true
     stdout: SplitParser {
       onRead: function(line) {
         var parts = String(line).trim().split(/\s+/)
@@ -467,7 +536,14 @@ Item {
         var video = parseInt(parts[1])
         root._fdinfoBusy = isNaN(busy) ? -1 : busy
         root._fdinfoVideo = isNaN(video) ? -1 : video
+        if (root.gpuSource === "fdinfo") {
+          root.gpuPercent = root._fdinfoBusy
+          root.gpuVideoPercent = root._fdinfoVideo
+        }
       }
+    }
+    stderr: SplitParser {
+      onRead: function(line) { console.warn("sysmon-gpu-busy:", line) }
     }
     onRunningChanged: {
       if (running) return
@@ -490,16 +566,16 @@ Item {
 
   Timer {
     id: fastPoll
-    interval: 2000
-    running: true
+    interval: Math.max(1, root.sampleMs)
+    running: root.hasUsers && root.sampleMs > 0
     repeat: true
     onTriggered: root.sample()
   }
 
   Timer {
     id: slowPoll
-    interval: root.viewers > 0 ? 5000 : 30000
-    running: true
+    interval: Math.max(1, root.discoverMs)
+    running: root.hasUsers && root.discoverMs > 0
     repeat: true
     triggeredOnStart: true
     onTriggered: if (!discoverProc.running) discoverProc.running = true
@@ -511,10 +587,5 @@ Item {
     id: primeTimer
     interval: 600
     onTriggered: root.sample()
-  }
-
-  Component.onCompleted: {
-    sample()
-    primeTimer.start()
   }
 }

@@ -13,7 +13,7 @@ then a headline meter; then the detail.
 
 | `stat`        | Icon | Card shows |
 |---------------|------|------------|
-| `cpu`         | chip with pins | Frequency, core count, load averages, a per-core meter grid |
+| `cpu`         | chip with pins | Frequency, CPU core power (core count where unavailable), load averages, a per-core meter grid |
 | `gpu`         | dual-fan card | Shader clock, temperature, video engine, power, device, VRAM and shared (GTT) memory meters |
 | `temperature` | thermometer | Sensor, current fan speed, warning and critical points |
 | `memory`      | memory module | Used / available / free / cached / buffers / total, plus swap |
@@ -139,6 +139,13 @@ open card shows. How often both run comes from `Model.js`:
 | Bar only, no input for 60s | 15s | 120s |
 | Session locked | stopped | stopped |
 
+## CPU power
+
+The CPU card's power is the cores alone: `average_all_core_power` in amdgpu's
+`gpu_metrics` table, format 3.0, which any user can read. RAPL is root-only,
+and its "core" domain on AMD counts a single core. Without that table the row
+shows the core count instead.
+
 ## GPU
 
 `sysmon-discover` picks one GPU and says how to read it:
@@ -154,7 +161,10 @@ open card shows. How often both run comes from `Model.js`:
   busiest non-video engine, video the busiest video engine, the same split
   amdgpu makes. Intel's clock is the GT frequency in MHz (0 while the GT
   sleeps); Qualcomm's comes from the GPU's devfreq, and its temperature from
-  the hottest `gpuss-*` thermal zone. Neither reports memory totals.
+  the hottest `gpuss-*` thermal zone. Intel's power is RAPL's "uncore" energy
+  counter, readable once `udev/70-sysmon-intel-gpu-power.rules` is installed.
+  Its shared memory is what the GPU's clients hold resident, against TTM's
+  page limit (`xe`) or half of RAM. Qualcomm reports neither.
 - **NVIDIA** has neither, so it gets no reading.
 
 The fdinfo reader runs as one long-lived process, started only while a GPU
@@ -178,7 +188,7 @@ reader against fake i915 and xe clients (`SYSMON_PROC_ROOT`,
 opens a sensor it does not need: reading a speaker amp's (wsa884x) hwmon
 temperature wakes the amp and its SoundWire bus, and discovery runs every 30s.
 `tests/cadence` checks the sampling intervals and what each pill makes a sample
-read (needs `node`).
+read, and `tests/cpu-power` the core power table (both need `node`).
 
 ## Editing it
 

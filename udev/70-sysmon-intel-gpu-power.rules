@@ -1,0 +1,9 @@
+# Lets sysmon show an integrated Intel GPU's power draw.
+#
+# RAPL's "uncore" (PP1) domain counts the graphics energy. Since the 2020
+# Platypus side channel the kernel makes energy_uj root-only; this opens the
+# graphics domain alone (not package or core) to the wheel group.
+#
+#   sudo install -m 644 udev/70-sysmon-intel-gpu-power.rules /etc/udev/rules.d/
+#   sudo udevadm trigger --action=add --subsystem-match=powercap
+ACTION=="add", SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ATTR{name}=="uncore", RUN+="/usr/bin/chgrp wheel /sys%p/energy_uj", RUN+="/usr/bin/chmod 0440 /sys%p/energy_uj"

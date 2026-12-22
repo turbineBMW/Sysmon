@@ -7,10 +7,13 @@
 # "<key> <value...>" line per fact:
 #
 #   temp <path>
+#   cpupower <gpu_metrics file>                          (AMD APUs only)
 #   fan <path> <label...>
 #   diskfs <pct> <usedKb> <freeKb> <totalKb> <device> <mount>
 #   gpu <device dir> <card> <driver> <sysfs|fdinfo>
 #   gpusensors <temp file|-> <power file|-> <clock file|-> <hz|mhz> <power label...>
+#   gpuenergy <energy_uj file> <max_energy_range_uj>     (Intel only)
+#   gpumemtotal <bytes>                                  (Intel only)
 #
 # Ported from willshell's system-monitor-slow / system-monitor-temp-path.
 
@@ -117,6 +120,21 @@ find_temp_path() {
 temp_path=$(find_temp_path)
 [ -n "$temp_path" ] && echo "temp $temp_path"
 
+# Power of the CPU cores alone. RAPL is root-only, and on AMD its "core" domain
+# counts a single core, but recent APUs total their cores in amdgpu's
+# world-readable gpu_metrics table, format 3.0. Reading that table can wake a
+# discrete card, so look only where hwmon names the "vddnb" rail APUs have.
+for h in "$sysfs_root"/class/drm/card[0-9]*/device/hwmon/hwmon*; do
+  read_attr "$h/in1_label" && [ "$attr" = vddnb ] || continue
+  f=${h%/hwmon/*}/gpu_metrics
+  [ -r "$f" ] || continue
+  # Bytes 2 and 3 of the header are the format and content revisions.
+  set -- $(od -An -tu1 -j2 -N2 "$f" 2>/dev/null)
+  [ "${1:-}.${2:-}" = 3.0 ] || continue
+  echo "cpupower $f"
+  break
+done
+
 # Label comes from fanN_label when the driver provides one, else
 # "<hwmon name> fanN".
 for f in "$sysfs_root"/class/hwmon/hwmon*/fan*_input; do
@@ -214,7 +232,9 @@ elif [ -n "$fd_card" ]; then
         if [ -r "$f" ]; then clock=$f; unit=mhz; break; fi
       done ;;
     xe)
-      for f in "$d"/device/tile0/gt0/freqs/act_freq; do
+      # Actual render-GT frequency in MHz, 0 while it sleeps. The kernel
+      # names the folder freq0; gt1, where present, is the media GT.
+      for f in "$d"/device/tile0/gt0/freq0/act_freq "$d"/device/tile0/gt0/freqs/act_freq; do
         if [ -r "$f" ]; then clock=$f; unit=mhz; break; fi
       done ;;
     msm*)
@@ -230,6 +250,34 @@ elif [ -n "$fd_card" ]; then
   esac
   echo "gpu $d/device ${d##*/} $driver fdinfo"
   echo "gpusensors $temp $power $clock $unit $plabel"
+  case $driver in
+    i915|xe)
+      # An integrated Intel GPU has no power sensor of its own, but RAPL's
+      # "uncore" domain (PP1) counts the graphics energy in microjoules.
+      # energy_uj is root-only unless a udev rule opens it (see README), so
+      # it is offered only once this user can read it.
+      for z in "$sysfs_root"/class/powercap/intel-rapl:*:*; do
+        read_attr "$z/name" && [ "$attr" = uncore ] || continue
+        [ -r "$z/energy_uj" ] || continue
+        read_attr "$z/max_energy_range_uj"
+        range=$attr
+        case $range in ''|*[!0-9]*) range=0 ;; esac
+        echo "gpuenergy $z/energy_uj $range"
+        break
+      done
+      # Shared memory has no fixed size. TTM's pages_limit caps the system
+      # pages a TTM driver (xe) can hold; without it, half of RAM, the share
+      # Windows reports for an integrated GPU.
+      read_attr "$sysfs_root/module/ttm/parameters/pages_limit"
+      pages=$attr
+      case $pages in ''|*[!0-9]*) pages=0 ;; esac
+      if [ "$driver" = xe ] && [ "$pages" -gt 0 ]; then
+        echo "gpumemtotal $((pages * 4096))"
+      else
+        kb=$(awk '/^MemTotal:/ { print $2 }' "${SYSMON_PROC_ROOT:-/proc}/meminfo" 2>/dev/null)
+        case $kb in ''|*[!0-9]*) ;; *) echo "gpumemtotal $((kb * 1024 / 2))" ;; esac
+      fi ;;
+  esac
 fi
 
 # Real filesystems, deduped by device; btrfs subvolume mounts share a device,

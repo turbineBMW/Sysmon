@@ -578,7 +578,18 @@ Panel {
               width: (parent.width - parent.spacing) / 2
               spacing: Style.spacing.labelGap
               InfoPair { label: "Frequency"; value: root.service ? Model.formatMhz(root.service.cpuFrequencyMhz) : "—" }
-              InfoPair { label: "Cores"; value: root.service && root.service.cpuCores.length > 0 ? String(root.service.cpuCores.length) : "—" }
+              // The cores alone, not the package. Where nothing reports that,
+              // the row falls back to the core count.
+              InfoPair {
+                visible: !!root.service && root.service.cpuPowerPath.length > 0
+                label: "Power"
+                value: root.service ? Model.formatWatts(root.service.cpuPowerW) : "—"
+              }
+              InfoPair {
+                visible: !root.service || root.service.cpuPowerPath.length === 0
+                label: "Cores"
+                value: root.service && root.service.cpuCores.length > 0 ? String(root.service.cpuCores.length) : "—"
+              }
             }
 
             Column {
@@ -696,8 +707,8 @@ Panel {
           }
 
           Column {
-            // Only amdgpu reports memory totals; Intel and Qualcomm GPUs share
-            // system memory and have none to show.
+            // amdgpu reports VRAM and GTT; Intel reports the shared system
+            // memory its clients hold. Qualcomm reports neither.
             visible: root.stat === "gpu" && !!root.service
               && (root.service.gpuVramTotal > 0 || root.service.gpuGttTotal > 0)
             width: parent.width

@@ -7,6 +7,7 @@
 # "<key> <value...>" line per fact:
 #
 #   temp <path>
+#   cpupower <gpu_metrics file>                          (AMD APUs only)
 #   fan <path> <label...>
 #   diskfs <pct> <usedKb> <freeKb> <totalKb> <device> <mount>
 #   gpu <device dir> <card> <driver> <sysfs|fdinfo>
@@ -118,6 +119,21 @@ find_temp_path() {
 
 temp_path=$(find_temp_path)
 [ -n "$temp_path" ] && echo "temp $temp_path"
+
+# Power of the CPU cores alone. RAPL is root-only, and on AMD its "core" domain
+# counts a single core, but recent APUs total their cores in amdgpu's
+# world-readable gpu_metrics table, format 3.0. Reading that table can wake a
+# discrete card, so look only where hwmon names the "vddnb" rail APUs have.
+for h in "$sysfs_root"/class/drm/card[0-9]*/device/hwmon/hwmon*; do
+  read_attr "$h/in1_label" && [ "$attr" = vddnb ] || continue
+  f=${h%/hwmon/*}/gpu_metrics
+  [ -r "$f" ] || continue
+  # Bytes 2 and 3 of the header are the format and content revisions.
+  set -- $(od -An -tu1 -j2 -N2 "$f" 2>/dev/null)
+  [ "${1:-}.${2:-}" = 3.0 ] || continue
+  echo "cpupower $f"
+  break
+done
 
 # Label comes from fanN_label when the driver provides one, else
 # "<hwmon name> fanN".

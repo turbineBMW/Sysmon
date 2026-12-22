@@ -219,6 +219,18 @@ function formatWatts(w) {
   return w.toFixed(w >= 100 ? 0 : 1) + " W"
 }
 
+// Watts drawn by all CPU cores together, from an AMD APU's gpu_metrics table
+// (an ArrayBuffer), or -1. Only format 3.0 is understood: its
+// average_all_core_power is a little-endian u32 of milliwatts at byte 132, all
+// ones when the firmware does not report it.
+function corePowerWatts(buffer) {
+  if (!buffer || buffer.byteLength < 136) return -1
+  var view = new DataView(buffer)
+  if (view.getUint8(2) !== 3 || view.getUint8(3) !== 0) return -1
+  var mw = view.getUint32(132, true)
+  return mw === 0xffffffff ? -1 : mw / 1000
+}
+
 function formatRpm(rpm) {
   if (rpm === undefined || rpm < 0) return "—"
   return rpm + " RPM"
@@ -228,8 +240,8 @@ function formatRpm(rpm) {
 
 // What one sample reads, from the pills on the bar: `users` holds one
 // {stat, open} per pill. A pill needs its own reading; an open card also needs
-// the detail rows only it shows (load and clock for the CPU, the GPU's
-// sensors, and the fan speed the temperature card lists). Disk usage comes
+// the detail rows only it shows (load, clock and power for the CPU, the
+// GPU's sensors, and the fan speed the temperature card lists). Disk usage comes
 // from the slow discovery pass, not the sample.
 function sampleNeeds(users) {
   var needs = { cpu: false, cpuDetail: false, memory: false, temperature: false, fan: false, gpu: false, gpuDetail: false }

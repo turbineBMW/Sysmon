@@ -1,0 +1,67 @@
+#!/bin/bash
+
+# Checks which gpu_metrics table scripts/sysmon-discover offers for CPU core
+# power, and how Model.js reads it:
+#
+#   tests/cpu-power
+
+set -u
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+
+failures=0
+
+# metrics <tree> <in1 label> <format> <content>
+metrics() {
+  local d=$root/$1/class/drm/card1/device
+  mkdir -p "$d/hwmon/hwmon3"
+  [[ -n $2 ]] && echo "$2" > "$d/hwmon/hwmon3/in1_label"
+  printf "\\x08\\x01\\x0$3\\x0$4" > "$d/gpu_metrics"
+}
+
+check() {
+  local got
+  got=$(SYSMON_SYSFS_ROOT=$root/$1 sh "$here/../scripts/sysmon-discover" | grep '^cpupower' | sed "s|$root/$1|SYS|")
+  if [[ $got == "$2" ]]; then
+    echo "ok   $1"
+  else
+    echo "FAIL $1: got '$got', want '$2'"
+    failures=$((failures + 1))
+  fi
+}
+
+metrics apu vddnb 3 0
+check apu "cpupower SYS/class/drm/card1/device/gpu_metrics"
+metrics older-apu vddnb 2 2
+check older-apu ""
+metrics discrete "" 3 0
+check discrete ""
+
+node - "$here/../Model.js" <<'JS' || failures=$((failures + 1))
+const fs = require("fs")
+const vm = require("vm")
+const Model = {}
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), Model)
+
+let failures = 0
+function check(name, got, want) {
+  console.log(got === want ? "ok   " + name : `FAIL ${name}: got ${got}, want ${want}`)
+  if (got !== want) failures++
+}
+function table(format, content, mw) {
+  const v = new DataView(new ArrayBuffer(264))
+  v.setUint8(2, format)
+  v.setUint8(3, content)
+  v.setUint32(132, mw, true)
+  return v.buffer
+}
+check("milliwatts to watts", Model.corePowerWatts(table(3, 0, 70500)), 70.5)
+check("not reported", Model.corePowerWatts(table(3, 0, 0xffffffff)), -1)
+check("other format", Model.corePowerWatts(table(2, 2, 5000)), -1)
+check("empty read", Model.corePowerWatts(new ArrayBuffer(0)), -1)
+process.exit(failures ? 1 : 0)
+JS
+
+(( failures == 0 ))

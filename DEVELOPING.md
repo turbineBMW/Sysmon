@@ -154,7 +154,10 @@ open card shows. How often both run comes from `Model.js`:
   busiest non-video engine, video the busiest video engine, the same split
   amdgpu makes. Intel's clock is the GT frequency in MHz (0 while the GT
   sleeps); Qualcomm's comes from the GPU's devfreq, and its temperature from
-  the hottest `gpuss-*` thermal zone. Neither reports memory totals.
+  the hottest `gpuss-*` thermal zone. Intel's power is RAPL's "uncore" energy
+  counter, readable once `udev/70-sysmon-intel-gpu-power.rules` is installed.
+  Its shared memory is what the GPU's clients hold resident, against TTM's
+  page limit (`xe`) or half of RAM. Qualcomm reports neither.
 - **NVIDIA** has neither, so it gets no reading.
 
 The fdinfo reader runs as one long-lived process, started only while a GPU

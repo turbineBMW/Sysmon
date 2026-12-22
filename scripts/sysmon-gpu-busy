@@ -4,12 +4,19 @@
 Reads per-client counters DRM publishes in /proc/<pid>/fdinfo. Service.qml
 starts it once and reads one line per sample:
 
-  <busy %> <video %>
+  <busy %> <video %> <shared memory bytes>
 
 with -1 for a figure the driver does not report. Busy is the busiest
 non-video engine (render, compute, copy) and video is the busiest video
 engine, so a playing video does not read as GPU load, the same split
 amdgpu's gpu_busy_percent / vcn_busy_percent makes.
+
+Shared memory is counted for Intel (i915, xe) only: the system memory the
+GPU's clients hold resident, every region but VRAM. A buffer two clients
+share (a window and the compositor) shows in both, so each client counts
+only its private memory, plus the largest shared total of any one client:
+the compositor imports nearly every shared buffer, so that is close to the
+set of them. Other drivers print -1.
 
   sysmon-gpu-busy <device dir> [interval seconds | stdin]
 
@@ -32,6 +39,7 @@ import time
 VIDEO_ENGINES = frozenset({
     "video", "video-enhance", "vcs", "vecs", "dec", "enc", "enc_1", "jpeg", "vcn", "vpe",
 })
+INTEL_DRIVERS = frozenset({"i915", "xe"})
 NEW_PID_EVERY = 3   # check /proc for newly launched PIDs every 6s at 2s cadence
 RESCAN_EVERY = 30   # full rescan every 60s at 2s cadence
 
@@ -200,6 +208,8 @@ class GpuSampler:
         cur_cyc = {}
         cur_tot = {}
         cap = {}
+        mem = -1
+        mem_shared = 0
 
         for expected_cid, entries in list(self.client_fds.items()):
             txt = None
@@ -226,6 +236,9 @@ class GpuSampler:
                 continue
 
             cid = ""
+            drv = ""
+            c_res = 0
+            c_shr = 0
             for line in txt.splitlines():
                 if not line.startswith("drm-"):
                     continue
@@ -233,7 +246,9 @@ class GpuSampler:
                 if not sep:
                     continue
                 val = val.strip()
-                if key == "drm-client-id":
+                if key == "drm-driver":
+                    drv = val.split()[0] if val else ""
+                elif key == "drm-client-id":
                     v = val.split()[0] if val else ""
                     if not v or v in seen_cids:
                         cid = ""
@@ -261,6 +276,38 @@ class GpuSampler:
                         parts = val.split()
                         if parts and parts[0].isdigit():
                             cur_cyc[(cid, key[11:])] = int(parts[0])
+                elif drv in INTEL_DRIVERS and cid and (
+                    key.startswith("drm-resident-") or key.startswith("drm-shared-")
+                ):
+                    is_res = key.startswith("drm-resident-")
+                    region = key[13:] if is_res else key[11:]
+                    if region.startswith(("vram", "local")):
+                        continue
+                    parts = val.split()
+                    if not parts or not parts[0].isdigit():
+                        continue
+                    num = int(parts[0])
+                    if len(parts) > 1:
+                        unit = parts[1]
+                        if unit == "KiB":
+                            num *= 1024
+                        elif unit == "MiB":
+                            num *= 1048576
+                    if is_res:
+                        c_res += num
+                    else:
+                        c_shr += num
+
+            if cid and drv in INTEL_DRIVERS:
+                if mem < 0:
+                    mem = 0
+                if c_res > c_shr:
+                    mem += c_res - c_shr
+                if c_shr > mem_shared:
+                    mem_shared = c_shr
+
+        if mem >= 0:
+            mem += mem_shared
 
         now = time.monotonic_ns()
         util = {}
@@ -319,7 +366,7 @@ class GpuSampler:
                 if u > busy:
                     busy = u
 
-        return f"{busy} {video}"
+        return f"{busy} {video} {mem}"
 
 
 def main():

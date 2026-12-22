@@ -235,6 +235,7 @@ Item {
       gpuTempC = -1
       gpuPowerW = -1
       gpuClockMhz = -1
+      _prevEnergyUj = -1
       return
     }
     if (gpuSource === "sysfs") {
@@ -247,14 +248,15 @@ Item {
       gpuVideoPercent = _fdinfoVideo
       gpuVramUsed = -1
       gpuVramTotal = -1
-      gpuGttUsed = -1
-      gpuGttTotal = -1
+      gpuGttUsed = _fdinfoShared >= 0 && gpuMemTotal > 0 ? _fdinfoShared : -1
+      gpuGttTotal = gpuGttUsed >= 0 ? gpuMemTotal : -1
       gpuBusyProc.write("\n")
     }
   }
 
   // The rows only the GPU card shows. amdgpu's video and memory files are
-  // card-only too; fdinfo's video figure arrives with the busy line for free.
+  // card-only too; fdinfo's video and shared figures arrive with the busy
+  // line for free.
   function sampleGpuDetail() {
     if (gpuDevice.length === 0) return
     if (gpuSource === "sysfs") {
@@ -276,9 +278,30 @@ Item {
     // where 0 is real: the GT is asleep.
     var uw = gpuPowerPath.length > 0 ? readNumber(gpuPowerFile) : -1
     gpuPowerW = uw >= 0 ? uw / 1e6 : -1
+    // No hwmon power (Intel integrated): watts from RAPL's graphics energy
+    // counter, microjoules over the time between samples.
+    if (gpuPowerPath.length === 0) gpuPowerW = sampleEnergy()
     var clock = gpuClockPath.length > 0 ? readNumber(gpuClockFile) : -1
     if (gpuClockUnit === "mhz") gpuClockMhz = clock >= 0 ? Math.round(clock) : -1
     else gpuClockMhz = clock > 0 ? Math.round(clock / 1e6) : -1
+  }
+
+  property real _prevEnergyUj: -1
+  property real _prevEnergyMs: -1
+
+  function sampleEnergy() {
+    var uj = gpuEnergyPath.length > 0 ? readNumber(gpuEnergyFile) : -1
+    var now = Date.now()
+    var prevUj = _prevEnergyUj
+    var prevMs = _prevEnergyMs
+    _prevEnergyUj = uj
+    _prevEnergyMs = now
+    if (uj < 0 || prevUj < 0 || now <= prevMs) return -1
+    var delta = uj - prevUj
+    // The counter wraps at max_energy_range_uj.
+    if (delta < 0 && gpuEnergyRange > 0) delta += gpuEnergyRange
+    if (delta < 0) return -1
+    return delta / ((now - prevMs) * 1000)
   }
 
   // The latest per-core figures. Published to cpuCores only while the CPU
@@ -388,13 +411,16 @@ Item {
   property string gpuClockPath: ""
   property string gpuClockUnit: "hz"
   property string gpuPowerLabel: ""
+  property string gpuEnergyPath: ""
+  property real gpuEnergyRange: 0
+  property real gpuMemTotal: -1
 
   function applySlow(text) {
     var lines = String(text || "").trim().split(/\n+/)
     var nextTemp = ""
     var nextFans = []
     var nextDisks = []
-    var nextGpu = { "device": "", "card": "", "driver": "", "source": "", "temp": "", "power": "", "clock": "", "unit": "hz", "powerLabel": "" }
+    var nextGpu = { "device": "", "card": "", "driver": "", "source": "", "temp": "", "power": "", "clock": "", "unit": "hz", "powerLabel": "", "energy": "", "energyRange": 0, "memTotal": -1 }
     for (var i = 0; i < lines.length; i++) {
       var tokens = lines[i].trim().split(/\s+/)
       if (tokens[0] === "temp" && tokens.length >= 2) {
@@ -421,6 +447,12 @@ Item {
         nextGpu.clock = tokens[3] === "-" ? "" : tokens[3]
         nextGpu.unit = tokens[4]
         nextGpu.powerLabel = tokens.slice(5).join(" ")
+      } else if (tokens[0] === "gpuenergy" && tokens.length >= 3) {
+        nextGpu.energy = tokens[1]
+        nextGpu.energyRange = parseFloat(tokens[2]) || 0
+      } else if (tokens[0] === "gpumemtotal" && tokens.length >= 2) {
+        var total = parseFloat(tokens[1])
+        nextGpu.memTotal = total > 0 ? total : -1
       }
     }
     tempPath = nextTemp
@@ -436,6 +468,10 @@ Item {
     gpuClockPath = nextGpu.clock
     gpuClockUnit = nextGpu.unit
     gpuPowerLabel = nextGpu.powerLabel
+    if (gpuEnergyPath !== nextGpu.energy) _prevEnergyUj = -1
+    gpuEnergyPath = nextGpu.energy
+    gpuEnergyRange = nextGpu.energyRange
+    gpuMemTotal = nextGpu.memTotal
     syncGpuBusy()
   }
 
@@ -453,6 +489,7 @@ Item {
 
   property int _fdinfoBusy: -1
   property int _fdinfoVideo: -1
+  property real _fdinfoShared: -1
   property string _gpuBusyDevice: ""
   property bool _gpuBusySwitching: false
 
@@ -471,6 +508,7 @@ Item {
       _gpuBusyDevice = gpuDevice
       _fdinfoBusy = -1
       _fdinfoVideo = -1
+      _fdinfoShared = -1
       gpuBusyProc.command = ["python3", gpuBusyScript, gpuDevice, "stdin"]
       gpuBusyProc.running = true
     }
@@ -498,6 +536,7 @@ Item {
   FileView { id: gpuGttTotalFile; path: root.gpuFile("mem_info_gtt_total"); blockAllReads: true; printErrors: false }
   FileView { id: gpuTempFile; path: root.gpuTempPath; blockAllReads: true; printErrors: false }
   FileView { id: gpuPowerFile; path: root.gpuPowerPath; blockAllReads: true; printErrors: false }
+  FileView { id: gpuEnergyFile; path: root.gpuEnergyPath; blockAllReads: true; printErrors: false }
   FileView { id: gpuClockFile; path: root.gpuClockPath; blockAllReads: true; printErrors: false }
 
   // One reader per discovered fan; the fanSample signal fans out a synchronous
@@ -536,9 +575,14 @@ Item {
         var video = parseInt(parts[1])
         root._fdinfoBusy = isNaN(busy) ? -1 : busy
         root._fdinfoVideo = isNaN(video) ? -1 : video
+        // Third field: Intel shared memory in bytes, -1 or absent elsewhere.
+        var shared = parts.length > 2 ? parseFloat(parts[2]) : -1
+        root._fdinfoShared = isNaN(shared) ? -1 : shared
         if (root.gpuSource === "fdinfo") {
           root.gpuPercent = root._fdinfoBusy
           root.gpuVideoPercent = root._fdinfoVideo
+          root.gpuGttUsed = root._fdinfoShared >= 0 && root.gpuMemTotal > 0 ? root._fdinfoShared : -1
+          root.gpuGttTotal = root.gpuGttUsed >= 0 ? root.gpuMemTotal : -1
         }
       }
     }
@@ -549,6 +593,7 @@ Item {
       if (running) return
       root._fdinfoBusy = -1
       root._fdinfoVideo = -1
+      root._fdinfoShared = -1
       // Stopped to switch GPUs: start the new one now. One that died waits
       // for the next discovery pass, so a failing reader cannot spin.
       if (root._gpuBusySwitching) {

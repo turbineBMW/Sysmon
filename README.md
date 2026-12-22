@@ -24,6 +24,21 @@ may be unavailable. The GPU pill works with AMD (`amdgpu`), Intel (`i915`,
 `xe`) and Qualcomm (`msm`) graphics. NVIDIA's driver reports no GPU load, so
 NVIDIA cards show no reading.
 
+### Intel GPU power
+
+An integrated Intel GPU has no power sensor of its own. Sysmon reads its draw
+from the processor's graphics energy counter (RAPL "uncore"), which the kernel
+makes readable only by root. To show it, install the included udev rule, which
+opens that one counter to the `wheel` group:
+
+```bash
+sudo install -m 644 udev/70-sysmon-intel-gpu-power.rules /etc/udev/rules.d/
+sudo udevadm trigger --action=add --subsystem-match=powercap
+```
+
+Without it the card's Power reads "—". The card's Shared memory row (the
+system memory the GPU's apps hold) needs no setup.
+
 ## Choose your pills
 
 Right-click any Sysmon pill and tick the stats you want. Each one gets its own

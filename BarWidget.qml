@@ -696,8 +696,8 @@ Panel {
           }
 
           Column {
-            // Only amdgpu reports memory totals; Intel and Qualcomm GPUs share
-            // system memory and have none to show.
+            // amdgpu reports VRAM and GTT; Intel reports the shared system
+            // memory its clients hold. Qualcomm reports neither.
             visible: root.stat === "gpu" && !!root.service
               && (root.service.gpuVramTotal > 0 || root.service.gpuGttTotal > 0)
             width: parent.width

@@ -816,6 +816,44 @@ Panel {
             }
           }
 
+          Column {
+            visible: root.stat === "temperature" && !!root.service && root.service.sensors.length > 0
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { foreground: root.foreground }
+
+            PanelSectionHeader {
+              text: "OTHER SENSORS"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            Grid {
+              id: sensorGrid
+              width: parent.width
+              columns: 2
+              columnSpacing: Style.space(20)
+              rowSpacing: Style.spacing.labelGap
+
+              Repeater {
+                model: root.service ? root.service.sensors : []
+
+                Item {
+                  required property var modelData
+                  width: (sensorGrid.width - sensorGrid.columnSpacing) / 2
+                  implicitHeight: sensorPair.implicitHeight
+
+                  InfoPair {
+                    id: sensorPair
+                    label: modelData.label
+                    value: modelData.tempC >= 0 ? modelData.tempC + "°C" : "—"
+                  }
+                }
+              }
+            }
+          }
+
           // ---------- Memory ----------
           Row {
             visible: root.stat === "memory"

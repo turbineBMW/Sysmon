@@ -7,6 +7,7 @@
 # "<key> <value...>" line per fact:
 #
 #   temp <path>
+#   sensor <path> <label...>                             (other temperatures)
 #   cpupower <gpu_metrics file>                          (AMD APUs only)
 #   fan <path> <label...>
 #   diskfs <pct> <usedKb> <freeKb> <totalKb> <device> <mount>
@@ -121,6 +122,56 @@ find_temp_path() {
 
 temp_path=$(find_temp_path)
 [ -n "$temp_path" ] && echo "temp $temp_path"
+
+# Other temperatures, for the open temperature card. Only drivers known to be
+# safe to read are listed, by name and label: opening the value itself can wake
+# hardware (see asleep). The GPUs have their own cards, and coretemp's per-core
+# readings only repeat the package. Sensors with a known meaning go first.
+#
+# The Surface's embedded controller labels its sensors by position (I_RTS2,
+# I_VTS1). What they measure differs per model, so only the one checked gets
+# plain names; the others keep the controller's.
+read_attr "$sysfs_root/class/dmi/id/product_name"
+product=$attr
+known= board= ssds=0
+for d in "$sysfs_root"/class/hwmon/hwmon*; do
+  read_attr "$d/name" || continue
+  case "$attr" in
+    surface_thermal)
+      for f in "$d"/temp*_input; do
+        [ -r "$f" ] && read_attr "${f%_input}_label" || continue
+        label=${attr#I_}
+        case "$product:$label" in
+          "Surface Pro for Business 13in 12th Ed Intel:VTS1") plain="1 Skin" ;;
+          "Surface Pro for Business 13in 12th Ed Intel:RTS2") plain="2 Charger" ;;
+          "Surface Pro for Business 13in 12th Ed Intel:RTS5") plain="3 Battery" ;;
+          *) plain= ;;
+        esac
+        if [ -n "$plain" ]; then
+          known="${known}$plain $f
+"
+        else
+          board="${board}$label $f
+"
+        fi
+      done ;;
+    nvme)
+      # temp1 is the composite; the rest are optional sensors behind it.
+      [ -r "$d/temp1_input" ] && ! asleep "$d" || continue
+      ssds=$((ssds + 1))
+      n=; [ "$ssds" -gt 1 ] && n="_$ssds"
+      known="${known}4 SSD$n $d/temp1_input
+" ;;
+    iwlwifi*)
+      [ -r "$d/temp1_input" ] && known="${known}5 Wi-Fi $d/temp1_input
+" ;;
+  esac
+done
+printf '%s' "$known" | sort | while read -r _ label f; do
+  case $label in SSD_*) label="SSD ${label#SSD_}" ;; esac
+  echo "sensor $f $label"
+done
+printf '%s' "$board" | sort | while read -r label f; do echo "sensor $f $label"; done
 
 # Power of the CPU cores alone. RAPL is root-only, and on AMD its "core" domain
 # counts a single core, but recent APUs total their cores in amdgpu's

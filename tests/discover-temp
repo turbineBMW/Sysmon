@@ -25,7 +25,7 @@ trap_sensor() { mkdir -p "$(dirname "$1")"; mkfifo "$1"; }
 # check <tree> <expected temp line>
 check() {
   local got want=$2
-  got=$(SYSMON_SYSFS_ROOT=$root/$1/sys timeout 5 sh "$discover" | grep -E '^temp ' | sed "s|$root/$1/sys|SYS|g")
+  got=$(SYSMON_SYSFS_ROOT=$root/$1/sys timeout 5 sh "$discover" | grep -E '^(temp|sensor) ' | sed "s|$root/$1/sys|SYS|g")
   if [[ $got == "$want" ]]; then
     echo "ok   $1"
   else
@@ -74,5 +74,46 @@ value "$s/hwmon/hwmon1/name" board
 value "$s/hwmon/hwmon1/device/power/runtime_status" active
 value "$s/hwmon/hwmon1/temp1_input" 38000
 check fallback "temp SYS/class/hwmon/hwmon1/temp1_input"
+
+# Surface: known sensors get names, the rest keep the controller's labels, an
+# unlisted driver is left out, and no value but the CPU's is opened.
+s=$root/surface/sys/class
+value "$s/dmi/id/product_name" "Surface Pro for Business 13in 12th Ed Intel"
+value "$s/hwmon/hwmon0/name" surface_thermal
+i=0
+for l in I_VTS2 I_RTS1 I_RTS2 I_RTS5 I_VTS1; do
+  i=$((i + 1))
+  value "$s/hwmon/hwmon0/temp${i}_label" "$l"
+  trap_sensor "$s/hwmon/hwmon0/temp${i}_input"
+done
+value "$s/hwmon/hwmon1/name" coretemp
+value "$s/hwmon/hwmon1/temp1_label" "Package id 0"
+value "$s/hwmon/hwmon1/temp1_input" 52000
+value "$s/hwmon/hwmon2/name" nvme
+trap_sensor "$s/hwmon/hwmon2/temp1_input"
+trap_sensor "$s/hwmon/hwmon2/temp2_input"
+value "$s/hwmon/hwmon3/name" iwlwifi_1
+trap_sensor "$s/hwmon/hwmon3/temp1_input"
+value "$s/hwmon/hwmon4/name" wsa884x
+trap_sensor "$s/hwmon/hwmon4/temp1_input"
+h=SYS/class/hwmon
+check surface "temp $h/hwmon1/temp1_input
+sensor $h/hwmon0/temp5_input Skin
+sensor $h/hwmon0/temp3_input Charger
+sensor $h/hwmon0/temp4_input Battery
+sensor $h/hwmon2/temp1_input SSD
+sensor $h/hwmon3/temp1_input Wi-Fi
+sensor $h/hwmon0/temp2_input RTS1
+sensor $h/hwmon0/temp1_input VTS2"
+
+# Another model: the same labels are not given names.
+s=$root/othersurface/sys/class
+value "$s/hwmon/hwmon0/name" surface_thermal
+value "$s/hwmon/hwmon0/temp1_label" I_RTS2
+trap_sensor "$s/hwmon/hwmon0/temp1_input"
+value "$s/hwmon/hwmon1/name" coretemp
+value "$s/hwmon/hwmon1/temp1_input" 52000
+check othersurface "temp $h/hwmon1/temp1_input
+sensor $h/hwmon0/temp1_input RTS2"
 
 exit $((failures > 0))

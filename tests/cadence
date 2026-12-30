@@ -35,6 +35,8 @@ check("discovery with a card open on battery", Model.discoverIntervalMs(state({ 
 const needs = Model.sampleNeeds([{ stat: "cpu" }, { stat: "disk" }])
 check("cpu pill alone", [needs.cpu, needs.cpuDetail, needs.memory, needs.temperature, needs.fan, needs.gpu], [true, false, false, false, false, false])
 check("open temperature card reads the fan", Model.sampleNeeds([{ stat: "temperature", open: true }]).fan, true)
+check("closed temperature pill leaves the other sensors alone", Model.sampleNeeds([{ stat: "temperature" }]).sensors, false)
+check("open temperature card reads the other sensors", Model.sampleNeeds([{ stat: "temperature", open: true }]).sensors, true)
 check("open gpu card reads its sensors", Model.sampleNeeds([{ stat: "gpu", open: true }]).gpuDetail, true)
 
 const e = Model.sampleNeeds([{ stat: "egpu" }])

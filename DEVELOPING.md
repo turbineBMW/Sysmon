@@ -16,7 +16,7 @@ then a headline meter; then the detail.
 | `cpu`         | chip with pins | Frequency, CPU core power (core count where unavailable), load averages, a per-core meter grid |
 | `gpu`         | dual-fan card | Shader clock, temperature, video engine, power, device, VRAM and shared (GTT) memory meters |
 | `egpu`        | one-fan card with a bolt | The same rows as `gpu`, for an external amdgpu card |
-| `temperature` | thermometer | Sensor, current fan speed, warning and critical points |
+| `temperature` | thermometer | Sensor, current fan speed, warning and critical points, then the other sensors: Surface controller, SSD, Wi-Fi |
 | `memory`      | memory module | Used / available / free / cached / buffers / total, plus swap |
 | `fan`         | four skewed blades | One metered row per discovered hwmon fan |
 | `disk`        | drive with platter | One metered row per real filesystem |
@@ -192,8 +192,8 @@ why there is no NPU stat.
 Qualcomm sysfs trees (`SYSMON_SYSFS_ROOT`). `tests/gpu-busy` checks the fdinfo
 reader against fake i915 and xe clients (`SYSMON_PROC_ROOT`,
 `SYSMON_DEV_ROOT`), so the Intel paths run on any machine.
-`tests/discover-temp` checks the CPU temperature pick and that discovery never
-opens a sensor it does not need: reading a speaker amp's (wsa884x) hwmon
+`tests/discover-temp` checks the CPU temperature pick, the other sensors listed,
+and that discovery never opens a sensor it does not need: reading a speaker amp's (wsa884x) hwmon
 temperature wakes the amp and its SoundWire bus, and discovery runs every 30s.
 `tests/cadence` checks the sampling intervals and what each pill makes a sample
 read, and `tests/cpu-power` the core power table (both need `node`).

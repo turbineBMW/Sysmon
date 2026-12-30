@@ -48,6 +48,10 @@ Item {
   property int tempC: -1
   property string tempPath: ""
 
+  // The other temperatures the open temperature card lists, {label, tempC},
+  // with -1 where a read failed.
+  property var sensors: []
+
   // fanRpm is the first spinning fan — the one the bar pill shows. `fans`
   // carries every discovered fan as {label, rpm} for the card.
   property int fanRpm: -1
@@ -164,8 +168,10 @@ Item {
   // sample interval is the measurement window, so no sleep is needed.
   property var _prevCpu: null
   property var _fanReadings: ({})
+  property var _sensorReadings: ({})
 
   signal fanSample()
+  signal sensorSample()
 
   readonly property string discoverScript: String(Qt.resolvedUrl("scripts/sysmon-discover")).replace(/^file:\/\//, "")
 
@@ -199,11 +205,23 @@ Item {
     if (needs.temperature && tempPath.length > 0) tempC = parseMilliC(readText(tempFile))
     else tempC = -1
 
+    if (needs.sensors) sampleSensors()
+
     if (needs.fan) sampleFans()
     else fanRpm = -1
 
     if (needs.gpuDetail) sampleGpuDetail()
     if (needs.egpuDetail) egpuReader.sampleDetail()
+  }
+
+  function sampleSensors() {
+    _sensorReadings = ({})
+    sensorSample()
+    var next = sensorSources.map(function(source) {
+      var t = _sensorReadings[source.path]
+      return { "label": source.label, "tempC": t === undefined ? -1 : t }
+    })
+    if (JSON.stringify(next) !== JSON.stringify(sensors)) sensors = next
   }
 
   function sampleFans() {
@@ -419,6 +437,7 @@ Item {
   // ---- sysfs sources picked by the slow poll's discovery pass --------------
 
   property var fanSources: [] // [{path, label}]
+  property var sensorSources: [] // [{path, label}]
   property string cpuPowerPath: "" // an AMD APU's gpu_metrics table
 
   property string gpuDevice: ""
@@ -439,6 +458,7 @@ Item {
     var nextTemp = ""
     var nextCpuPower = ""
     var nextFans = []
+    var nextSensors = []
     var nextDisks = []
     var nextEgpu = { "device": "", "card": "", "driver": "", "temp": "", "power": "", "clock": "" }
     var nextGpu = { "device": "", "card": "", "driver": "", "source": "", "temp": "", "power": "", "clock": "", "unit": "hz", "powerLabel": "", "energy": "", "energyRange": 0, "memTotal": -1 }
@@ -450,6 +470,8 @@ Item {
         nextCpuPower = tokens[1]
       } else if (tokens[0] === "fan" && tokens.length >= 3) {
         nextFans.push({ "path": tokens[1], "label": tokens.slice(2).join(" ") })
+      } else if (tokens[0] === "sensor" && tokens.length >= 3) {
+        nextSensors.push({ "path": tokens[1], "label": tokens.slice(2).join(" ") })
       } else if (tokens[0] === "diskfs" && tokens.length >= 7) {
         nextDisks.push({
           "percent": parseInt(tokens[1]),
@@ -490,6 +512,7 @@ Item {
     cpuPowerPath = nextCpuPower
     // Only rebuild the fan readers when the hardware actually changed.
     if (JSON.stringify(nextFans) !== JSON.stringify(fanSources)) fanSources = nextFans
+    if (JSON.stringify(nextSensors) !== JSON.stringify(sensorSources)) sensorSources = nextSensors
     disks = nextDisks
     gpuDevice = nextGpu.device
     gpuCard = nextGpu.card
@@ -601,6 +624,33 @@ Item {
         function onFanSample() {
           fanFile.reload()
           root._fanReadings[fanScope.modelData.path] = root.parseCount(fanFile.text())
+        }
+      }
+    }
+  }
+
+  // The same for the temperature card's other sensors.
+  Variants {
+    model: root.sensorSources
+
+    Scope {
+      id: sensorScope
+      required property var modelData
+
+      FileView {
+        id: sensorFile
+        path: sensorScope.modelData.path
+        // Reading can wake the device, so not until a card asks.
+        preload: false
+        blockAllReads: true
+        printErrors: false
+      }
+
+      Connections {
+        target: root
+        function onSensorSample() {
+          sensorFile.reload()
+          root._sensorReadings[sensorScope.modelData.path] = root.parseMilliC(sensorFile.text())
         }
       }
     }

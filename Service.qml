@@ -70,6 +70,10 @@ Item {
   property real gpuPowerW: -1
   property real gpuClockMhz: -1
 
+  // An external amdgpu card, read apart from the built-in GPU above.
+  readonly property alias egpu: egpuReader
+  Egpu { id: egpuReader; readNumber: root.readNumber }
+
   // ---- who is looking ---------------------------------------------------------
 
   // Every pill registers itself with setUser(): its stat, whether its card is
@@ -178,6 +182,7 @@ Item {
       cpuPercent = -1
     }
     sampleGpu()
+    if (needs.egpu) egpuReader.sample()
     sampleExtras()
   }
 
@@ -198,6 +203,7 @@ Item {
     else fanRpm = -1
 
     if (needs.gpuDetail) sampleGpuDetail()
+    if (needs.egpuDetail) egpuReader.sampleDetail()
   }
 
   function sampleFans() {
@@ -434,6 +440,7 @@ Item {
     var nextCpuPower = ""
     var nextFans = []
     var nextDisks = []
+    var nextEgpu = { "device": "", "card": "", "driver": "", "temp": "", "power": "", "clock": "" }
     var nextGpu = { "device": "", "card": "", "driver": "", "source": "", "temp": "", "power": "", "clock": "", "unit": "hz", "powerLabel": "", "energy": "", "energyRange": 0, "memTotal": -1 }
     for (var i = 0; i < lines.length; i++) {
       var tokens = lines[i].trim().split(/\s+/)
@@ -457,6 +464,14 @@ Item {
         nextGpu.card = tokens[2]
         nextGpu.driver = tokens[3]
         nextGpu.source = tokens[4]
+      } else if (tokens[0] === "egpu" && tokens.length >= 5) {
+        nextEgpu.device = tokens[1]
+        nextEgpu.card = tokens[2]
+        nextEgpu.driver = tokens[3]
+      } else if (tokens[0] === "egpusensors" && tokens.length >= 6) {
+        nextEgpu.temp = tokens[1] === "-" ? "" : tokens[1]
+        nextEgpu.power = tokens[2] === "-" ? "" : tokens[2]
+        nextEgpu.clock = tokens[3] === "-" ? "" : tokens[3]
       } else if (tokens[0] === "gpusensors" && tokens.length >= 6) {
         nextGpu.temp = tokens[1] === "-" ? "" : tokens[1]
         nextGpu.power = tokens[2] === "-" ? "" : tokens[2]
@@ -489,6 +504,14 @@ Item {
     gpuEnergyPath = nextGpu.energy
     gpuEnergyRange = nextGpu.energyRange
     gpuMemTotal = nextGpu.memTotal
+    var egpuArrived = egpuReader.gpuDevice !== nextEgpu.device
+    egpuReader.gpuDevice = nextEgpu.device
+    egpuReader.gpuCard = nextEgpu.card
+    egpuReader.gpuDriver = nextEgpu.driver
+    egpuReader.gpuTempPath = nextEgpu.temp
+    egpuReader.gpuPowerPath = nextEgpu.power
+    egpuReader.gpuClockPath = nextEgpu.clock
+    if (egpuArrived && needs.egpu) egpuReader.sample()
     syncGpuBusy()
   }
 
@@ -642,6 +665,20 @@ Item {
     repeat: true
     triggeredOnStart: true
     onTriggered: if (!discoverProc.running) discoverProc.running = true
+  }
+
+  // Discovery can be two minutes apart, too slow for a cable being plugged in
+  // or an eject, so with an eGPU pill on the bar the kernel's device events ask
+  // for a pass. This only blocks; it does not poll.
+  Process {
+    running: root.needs.egpu && !root.sessionLocked
+    command: ["udevadm", "monitor", "--udev", "--subsystem-match=drm"]
+    stdout: SplitParser { onRead: function(line) { gpuSettle.restart() } }
+  }
+  Timer {
+    id: gpuSettle
+    interval: 800
+    onTriggered: if (root.discoverMs > 0) slowPoll.restart()
   }
 
   // The first /proc/stat delta needs a second snapshot; take it quickly rather

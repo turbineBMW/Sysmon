@@ -24,6 +24,9 @@ may be unavailable. The GPU pill works with AMD (`amdgpu`), Intel (`i915`,
 `xe`) and Qualcomm (`msm`) graphics. NVIDIA's driver reports no GPU load, so
 NVIDIA cards show no reading.
 
+An external AMD GPU (Thunderbolt or USB4) gets a pill of its own, shown only
+while the card is connected. The GPU pill stays with the built-in graphics.
+
 ### CPU power
 
 The CPU card shows the power drawn by the processor cores alone, without the
@@ -61,6 +64,7 @@ widget. In
 [
   { "id": "turbinebmw.sysmon", "stat": "cpu" },
   { "id": "turbinebmw.sysmon", "stat": "gpu" },
+  { "id": "turbinebmw.sysmon", "stat": "egpu" },
   { "id": "turbinebmw.sysmon", "stat": "temperature" },
   { "id": "turbinebmw.sysmon", "stat": "memory" },
   { "id": "turbinebmw.sysmon", "stat": "fan" },

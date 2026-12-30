@@ -15,6 +15,7 @@ then a headline meter; then the detail.
 |---------------|------|------------|
 | `cpu`         | chip with pins | Frequency, CPU core power (core count where unavailable), load averages, a per-core meter grid |
 | `gpu`         | dual-fan card | Shader clock, temperature, video engine, power, device, VRAM and shared (GTT) memory meters |
+| `egpu`        | one-fan card with a bolt | The same rows as `gpu`, for an external amdgpu card |
 | `temperature` | thermometer | Sensor, current fan speed, warning and critical points |
 | `memory`      | memory module | Used / available / free / cached / buffers / total, plus swap |
 | `fan`         | four skewed blades | One metered row per discovered hwmon fan |
@@ -31,7 +32,7 @@ Nerd Font glyphs came first and were the wrong call: the bar's other icons
 and MDI's `cpu-64-bit` and `memory` carry enough fine detail that at 13px
 they turned to mush beside them.
 
-Two rules keep a seventh icon consistent with these six:
+Two rules keep a new icon consistent with these seven:
 
 - draw inside the live area, `2..22` on both axes, with 2.2-unit strokes
 - declare the art's real height in `ART_HEIGHT`; `StatIcon` scales every icon
@@ -58,6 +59,7 @@ The plugin is `allowMultiple`, so one entry per stat goes in
 ```json
 { "id": "turbinebmw.sysmon", "stat": "cpu" },
 { "id": "turbinebmw.sysmon", "stat": "gpu" },
+{ "id": "turbinebmw.sysmon", "stat": "egpu" },
 { "id": "turbinebmw.sysmon", "stat": "temperature" },
 { "id": "turbinebmw.sysmon", "stat": "memory" },
 { "id": "turbinebmw.sysmon", "stat": "fan" },
@@ -69,7 +71,7 @@ RPM the meter treats as full scale), `warningThreshold` and
 `criticalThreshold` (percent).
 
 Left click opens the card. Right click opens the pill menu: a checklist of
-the six stats, then an "Open btop" button.
+the seven stats, then an "Open btop" button.
 
 ## Pill menu
 
@@ -166,6 +168,12 @@ shows the core count instead.
   Its shared memory is what the GPU's clients hold resident, against TTM's
   page limit (`xe`) or half of RAM. Qualcomm reports neither.
 - **NVIDIA** has neither, so it gets no reading.
+
+An amdgpu card the kernel marks `removable` (behind Thunderbolt or USB4) is an
+eGPU. It is reported as `egpu`, read by `Egpu.qml`, and never picked as `gpu`
+unless it is the only GPU. Its pill hides while no such card is attached; a
+`udevadm monitor` that runs only while that pill is on the bar asks for a
+discovery pass when a card comes or goes. Its fans are listed last.
 
 The fdinfo reader runs as one long-lived process, started only while a GPU
 pill is on the bar, and samples when `Service.qml` writes it a line, so it

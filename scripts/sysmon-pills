@@ -3,7 +3,7 @@
 # Puts one stat's pill on the bar or takes it off, for the right-click menu in
 # BarWidget.qml:
 #
-#   sysmon-pills <cpu|gpu|temperature|memory|fan|disk> <on|off>
+#   sysmon-pills <cpu|gpu|egpu|temperature|memory|fan|disk> <on|off>
 #
 # A bar widget cannot rewrite the layout itself (the shell keeps that for
 # kind "bar" plugins), and `omarchy bar put` leaves a widget that is already on
@@ -13,7 +13,8 @@
 #
 # A new pill joins the section the other pills are in, in the menu's order, so
 # toggling stats never scatters them. The last pill is never removed: it is the
-# only way back into the menu.
+# only way back into the menu. The eGPU pill hides without an eGPU, so it does
+# not count as one.
 
 set -euo pipefail
 
@@ -23,8 +24,8 @@ stat="${1:-}"
 mode="${2:-}"
 
 case "$stat" in
-  cpu|gpu|temperature|memory|fan|disk) ;;
-  *) fail "stat must be cpu, gpu, temperature, memory, fan, or disk" ;;
+  cpu|gpu|egpu|temperature|memory|fan|disk) ;;
+  *) fail "stat must be cpu, gpu, egpu, temperature, memory, fan, or disk" ;;
 esac
 case "$mode" in
   on|off) ;;
@@ -46,17 +47,17 @@ HELPERS='
 
 if [[ $mode == "off" ]]; then
   commit "$HELPERS $NORMALIZE
-    | (pills | length) as \$total
+    | (pills | map(select(stat_of != \$stat and stat_of != \"egpu\")) | length) as \$left
     | (pills | map(select(stat_of == \$stat)) | length) as \$hits
     | if \$hits == 0 then .
-      elif \$total - \$hits < 1 then error(\"the last sysmon pill stays on the bar\")
+      elif \$left < 1 then error(\"the last sysmon pill stays on the bar\")
       else .bar.layout |= map_values(
         if type == \"array\" then map(select((pill and stat_of == \$stat) | not)) else . end)
       end
   " \
     --arg id "turbinebmw.sysmon" \
     --arg stat "$stat" \
-    --argjson order '["cpu","gpu","temperature","memory","fan","disk"]'
+    --argjson order '["cpu","gpu","egpu","temperature","memory","fan","disk"]'
 else
   commit "$HELPERS $NORMALIZE
     | if any(pills[]; stat_of == \$stat) then .
@@ -73,5 +74,5 @@ else
   " \
     --arg id "turbinebmw.sysmon" \
     --arg stat "$stat" \
-    --argjson order '["cpu","gpu","temperature","memory","fan","disk"]'
+    --argjson order '["cpu","gpu","egpu","temperature","memory","fan","disk"]'
 fi

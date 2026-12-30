@@ -61,6 +61,11 @@ function blade(degrees) {
     " A" + r + " " + r + " 0 1 1 " + (cx + px) + " " + (cy + py) + " Z"
 }
 
+// Lightning bolt, wound clockwise like the other solid parts.
+function bolt() {
+  return "M17.2 5 L16.7 8.5 L18.9 8.5 L14.5 14 L15.1 10.4 L12.9 10.4 Z"
+}
+
 // Art height in grid units, per icon. The renderer scales each icon so these
 // all land on the same painted height, which is what actually reads as
 // "consistent" — a shared viewBox alone would not.
@@ -68,6 +73,7 @@ var ART_HEIGHT = {
   cpu: 20,
   // Board top to the tips of the edge connector.
   gpu: 19,
+  egpu: 19,
   temperature: 20,
   // The module is turned upright when rendered, making its 20-unit width
   // the painted height.
@@ -105,6 +111,15 @@ function pathFor(stat) {
       rr(2, 2.5, 20, 14, 2.5), rrHole(4.2, 4.7, 15.6, 9.6, 1.5),
       circ(8.3, 9.5, 3.3), circHole(8.3, 9.5, 1.1),
       circ(15.7, 9.5, 3.3), circHole(15.7, 9.5, 1.1),
+      rr(4.6, 15, 3.4, 6.5, 0.8), rr(9.4, 15, 9.2, 6.5, 0.8)
+    ].join(" ")
+
+  // The same card with one fan and a Thunderbolt bolt: a GPU on a cable.
+  case "egpu":
+    return [
+      rr(2, 2.5, 20, 14, 2.5), rrHole(4.2, 4.7, 15.6, 9.6, 1.5),
+      circ(8.4, 9.5, 3.4), circHole(8.4, 9.5, 1.1),
+      bolt(),
       rr(4.6, 15, 3.4, 6.5, 0.8), rr(9.4, 15, 9.2, 6.5, 0.8)
     ].join(" ")
 

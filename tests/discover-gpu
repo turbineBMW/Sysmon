@@ -24,14 +24,14 @@ card() {
 value() { mkdir -p "$(dirname "$1")"; echo "$2" > "$1"; }
 
 # Every tree gets 16 GiB of RAM, so a stray shared-memory total shows up.
-for t in amd i915 xe xe-rapl msm nvidia; do
+for t in amd i915 xe xe-rapl msm nvidia egpu egpu-only; do
   value "$root/$t/proc/meminfo" "MemTotal:       16777216 kB"
 done
 
 # check <tree> <expected gpu and gpusensors lines>
 check() {
   local got want=$2
-  got=$(SYSMON_SYSFS_ROOT=$root/$1/sys SYSMON_PROC_ROOT=$root/$1/proc sh "$discover" | grep -E '^gpu' | sed "s|$root/$1/sys|SYS|g")
+  got=$(SYSMON_SYSFS_ROOT=$root/$1/sys SYSMON_PROC_ROOT=$root/$1/proc sh "$discover" | grep -E '^e?gpu' | sed "s|$root/$1/sys|SYS|g")
   if [[ $got == "$want" ]]; then
     echo "ok   $1"
   else
@@ -105,5 +105,31 @@ gpusensors SYS/class/thermal/thermal_zone41/temp - SYS/class/devfreq/3d00000.gpu
 # NVIDIA alone: no reading at all.
 card nvidia card0 nvidia
 check nvidia ""
+
+# Built-in Intel with an amdgpu card over Thunderbolt: each gets its own lines.
+card egpu card0 xe
+card egpu card1 amdgpu
+s=$root/egpu/sys/class/drm
+value "$s/card0/device/tile0/gt0/freq0/act_freq" 700
+value "$s/card1/device/removable" removable
+value "$s/card1/device/gpu_busy_percent" 12
+value "$s/card1/device/hwmon/hwmon9/temp1_input" 43000
+value "$s/card1/device/hwmon/hwmon9/power1_average" 53000000
+value "$s/card1/device/hwmon/hwmon9/power1_label" PPT
+value "$s/card1/device/hwmon/hwmon9/freq1_input" 2000000000
+check egpu "egpu SYS/class/drm/card1/device card1 amdgpu sysfs
+egpusensors SYS/class/drm/card1/device/hwmon/hwmon9/temp1_input SYS/class/drm/card1/device/hwmon/hwmon9/power1_average SYS/class/drm/card1/device/hwmon/hwmon9/freq1_input hz PPT
+gpu SYS/class/drm/card0/device card0 xe fdinfo
+gpusensors - - SYS/class/drm/card0/device/tile0/gt0/freq0/act_freq mhz power
+gpumemtotal 8589934592"
+
+# Nothing but an external card: it is the GPU as well.
+card egpu-only card0 amdgpu
+value "$root/egpu-only/sys/class/drm/card0/device/removable" removable
+value "$root/egpu-only/sys/class/drm/card0/device/gpu_busy_percent" 5
+check egpu-only "egpu SYS/class/drm/card0/device card0 amdgpu sysfs
+egpusensors - - - hz power
+gpu SYS/class/drm/card0/device card0 amdgpu sysfs
+gpusensors - - - hz power"
 
 (( failures == 0 ))

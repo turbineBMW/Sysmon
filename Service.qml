@@ -48,6 +48,10 @@ Item {
   property int tempC: -1
   property string tempPath: ""
 
+  // The other temperatures the open temperature card lists, {label, tempC},
+  // with -1 where a read failed.
+  property var sensors: []
+
   // fanRpm is the first spinning fan — the one the bar pill shows. `fans`
   // carries every discovered fan as {label, rpm} for the card.
   property int fanRpm: -1
@@ -69,6 +73,10 @@ Item {
   property int gpuTempC: -1
   property real gpuPowerW: -1
   property real gpuClockMhz: -1
+
+  // An external amdgpu card, read apart from the built-in GPU above.
+  readonly property alias egpu: egpuReader
+  Egpu { id: egpuReader; readNumber: root.readNumber }
 
   // ---- who is looking ---------------------------------------------------------
 
@@ -160,8 +168,10 @@ Item {
   // sample interval is the measurement window, so no sleep is needed.
   property var _prevCpu: null
   property var _fanReadings: ({})
+  property var _sensorReadings: ({})
 
   signal fanSample()
+  signal sensorSample()
 
   readonly property string discoverScript: String(Qt.resolvedUrl("scripts/sysmon-discover")).replace(/^file:\/\//, "")
 
@@ -178,6 +188,7 @@ Item {
       cpuPercent = -1
     }
     sampleGpu()
+    if (needs.egpu) egpuReader.sample()
     sampleExtras()
   }
 
@@ -194,10 +205,23 @@ Item {
     if (needs.temperature && tempPath.length > 0) tempC = parseMilliC(readText(tempFile))
     else tempC = -1
 
+    if (needs.sensors) sampleSensors()
+
     if (needs.fan) sampleFans()
     else fanRpm = -1
 
     if (needs.gpuDetail) sampleGpuDetail()
+    if (needs.egpuDetail) egpuReader.sampleDetail()
+  }
+
+  function sampleSensors() {
+    _sensorReadings = ({})
+    sensorSample()
+    var next = sensorSources.map(function(source) {
+      var t = _sensorReadings[source.path]
+      return { "label": source.label, "tempC": t === undefined ? -1 : t }
+    })
+    if (JSON.stringify(next) !== JSON.stringify(sensors)) sensors = next
   }
 
   function sampleFans() {
@@ -413,6 +437,7 @@ Item {
   // ---- sysfs sources picked by the slow poll's discovery pass --------------
 
   property var fanSources: [] // [{path, label}]
+  property var sensorSources: [] // [{path, label}]
   property string cpuPowerPath: "" // an AMD APU's gpu_metrics table
 
   property string gpuDevice: ""
@@ -433,7 +458,9 @@ Item {
     var nextTemp = ""
     var nextCpuPower = ""
     var nextFans = []
+    var nextSensors = []
     var nextDisks = []
+    var nextEgpu = { "device": "", "card": "", "driver": "", "temp": "", "power": "", "clock": "" }
     var nextGpu = { "device": "", "card": "", "driver": "", "source": "", "temp": "", "power": "", "clock": "", "unit": "hz", "powerLabel": "", "energy": "", "energyRange": 0, "memTotal": -1 }
     for (var i = 0; i < lines.length; i++) {
       var tokens = lines[i].trim().split(/\s+/)
@@ -443,6 +470,8 @@ Item {
         nextCpuPower = tokens[1]
       } else if (tokens[0] === "fan" && tokens.length >= 3) {
         nextFans.push({ "path": tokens[1], "label": tokens.slice(2).join(" ") })
+      } else if (tokens[0] === "sensor" && tokens.length >= 3) {
+        nextSensors.push({ "path": tokens[1], "label": tokens.slice(2).join(" ") })
       } else if (tokens[0] === "diskfs" && tokens.length >= 7) {
         nextDisks.push({
           "percent": parseInt(tokens[1]),
@@ -457,6 +486,14 @@ Item {
         nextGpu.card = tokens[2]
         nextGpu.driver = tokens[3]
         nextGpu.source = tokens[4]
+      } else if (tokens[0] === "egpu" && tokens.length >= 5) {
+        nextEgpu.device = tokens[1]
+        nextEgpu.card = tokens[2]
+        nextEgpu.driver = tokens[3]
+      } else if (tokens[0] === "egpusensors" && tokens.length >= 6) {
+        nextEgpu.temp = tokens[1] === "-" ? "" : tokens[1]
+        nextEgpu.power = tokens[2] === "-" ? "" : tokens[2]
+        nextEgpu.clock = tokens[3] === "-" ? "" : tokens[3]
       } else if (tokens[0] === "gpusensors" && tokens.length >= 6) {
         nextGpu.temp = tokens[1] === "-" ? "" : tokens[1]
         nextGpu.power = tokens[2] === "-" ? "" : tokens[2]
@@ -475,6 +512,7 @@ Item {
     cpuPowerPath = nextCpuPower
     // Only rebuild the fan readers when the hardware actually changed.
     if (JSON.stringify(nextFans) !== JSON.stringify(fanSources)) fanSources = nextFans
+    if (JSON.stringify(nextSensors) !== JSON.stringify(sensorSources)) sensorSources = nextSensors
     disks = nextDisks
     gpuDevice = nextGpu.device
     gpuCard = nextGpu.card
@@ -489,6 +527,14 @@ Item {
     gpuEnergyPath = nextGpu.energy
     gpuEnergyRange = nextGpu.energyRange
     gpuMemTotal = nextGpu.memTotal
+    var egpuArrived = egpuReader.gpuDevice !== nextEgpu.device
+    egpuReader.gpuDevice = nextEgpu.device
+    egpuReader.gpuCard = nextEgpu.card
+    egpuReader.gpuDriver = nextEgpu.driver
+    egpuReader.gpuTempPath = nextEgpu.temp
+    egpuReader.gpuPowerPath = nextEgpu.power
+    egpuReader.gpuClockPath = nextEgpu.clock
+    if (egpuArrived && needs.egpu) egpuReader.sample()
     syncGpuBusy()
   }
 
@@ -583,6 +629,33 @@ Item {
     }
   }
 
+  // The same for the temperature card's other sensors.
+  Variants {
+    model: root.sensorSources
+
+    Scope {
+      id: sensorScope
+      required property var modelData
+
+      FileView {
+        id: sensorFile
+        path: sensorScope.modelData.path
+        // Reading can wake the device, so not until a card asks.
+        preload: false
+        blockAllReads: true
+        printErrors: false
+      }
+
+      Connections {
+        target: root
+        function onSensorSample() {
+          sensorFile.reload()
+          root._sensorReadings[sensorScope.modelData.path] = root.parseMilliC(sensorFile.text())
+        }
+      }
+    }
+  }
+
   Process {
     id: gpuBusyProc
     stdinEnabled: true
@@ -642,6 +715,20 @@ Item {
     repeat: true
     triggeredOnStart: true
     onTriggered: if (!discoverProc.running) discoverProc.running = true
+  }
+
+  // Discovery can be two minutes apart, too slow for a cable being plugged in
+  // or an eject, so with an eGPU pill on the bar the kernel's device events ask
+  // for a pass. This only blocks; it does not poll.
+  Process {
+    running: root.needs.egpu && !root.sessionLocked
+    command: ["udevadm", "monitor", "--udev", "--subsystem-match=drm"]
+    stdout: SplitParser { onRead: function(line) { gpuSettle.restart() } }
+  }
+  Timer {
+    id: gpuSettle
+    interval: 800
+    onTriggered: if (root.discoverMs > 0) slowPoll.restart()
   }
 
   // The first /proc/stat delta needs a second snapshot; take it quickly rather

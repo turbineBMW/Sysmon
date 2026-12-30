@@ -62,6 +62,31 @@ var STATS = {
       "Inference at full tilt"
     ]
   },
+  egpu: {
+    title: "External graphics",
+    unit: "%",
+    calm: [
+      "Lounging on the cable",
+      "Big fans, small dreams",
+      "Waiting for a game",
+      "Tethered and dozing",
+      "Muscle on standby"
+    ],
+    busy: [
+      "Earning its desk space",
+      "Shovelling frames upstream",
+      "Flexing over Thunderbolt",
+      "Shading by the bucketful",
+      "Heating the desk"
+    ],
+    alarm: [
+      "Every shader pegged",
+      "Cable glowing",
+      "Desk heater engaged",
+      "Frames at full tilt",
+      "Nothing left in the box"
+    ]
+  },
   temperature: {
     title: "CPU temperature",
     unit: "°",
@@ -169,7 +194,7 @@ function statDef(stat) {
 }
 
 function statIds() {
-  return ["cpu", "gpu", "temperature", "memory", "fan", "disk"]
+  return ["cpu", "gpu", "egpu", "temperature", "memory", "fan", "disk"]
 }
 
 // Pick a tier from the same ratio the meter draws, then a phrase within it.
@@ -241,10 +266,10 @@ function formatRpm(rpm) {
 // What one sample reads, from the pills on the bar: `users` holds one
 // {stat, open} per pill. A pill needs its own reading; an open card also needs
 // the detail rows only it shows (load, clock and power for the CPU, the
-// GPU's sensors, and the fan speed the temperature card lists). Disk usage comes
-// from the slow discovery pass, not the sample.
+// GPU's sensors, and the fan speed and other sensors the temperature card
+// lists). Disk usage comes from the slow discovery pass, not the sample.
 function sampleNeeds(users) {
-  var needs = { cpu: false, cpuDetail: false, memory: false, temperature: false, fan: false, gpu: false, gpuDetail: false }
+  var needs = { cpu: false, cpuDetail: false, memory: false, temperature: false, sensors: false, fan: false, gpu: false, gpuDetail: false, egpu: false, egpuDetail: false }
   var list = users || []
   for (var i = 0; i < list.length; i++) {
     var stat = String(list[i].stat || "")
@@ -256,12 +281,18 @@ function sampleNeeds(users) {
       needs.memory = true
     } else if (stat === "temperature") {
       needs.temperature = true
-      if (open) needs.fan = true
+      if (open) {
+        needs.fan = true
+        needs.sensors = true
+      }
     } else if (stat === "fan") {
       needs.fan = true
     } else if (stat === "gpu") {
       needs.gpu = true
       if (open) needs.gpuDetail = true
+    } else if (stat === "egpu") {
+      needs.egpu = true
+      if (open) needs.egpuDetail = true
     }
   }
   return needs
@@ -293,6 +324,8 @@ function shortValue(stat, service, mount) {
   switch (String(stat)) {
   case "gpu":
     return service.gpuPercent >= 0 ? service.gpuPercent + "%" : "—"
+  case "egpu":
+    return service.egpu && service.egpu.gpuPercent >= 0 ? service.egpu.gpuPercent + "%" : "—"
   case "temperature":
     return service.tempC >= 0 ? service.tempC + "°C" : "—"
   case "memory":

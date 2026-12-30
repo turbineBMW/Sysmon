@@ -26,6 +26,15 @@ Panel {
 
   readonly property var def: Model.statDef(stat)
 
+  // The GPU and eGPU cards share their rows; this is where the numbers come from.
+  readonly property bool isGpu: stat === "gpu" || stat === "egpu"
+  readonly property var gpuData: !service ? null : stat === "egpu" ? service.egpu : service
+
+  // The eGPU pill is on the bar only while an eGPU is attached.
+  readonly property bool present: stat !== "egpu" || (!!gpuData && gpuData.gpuDevice !== "")
+  onPresentChanged: if (!present) { menuOpen = false; close() }
+  visible: present
+
   // ---- theme ---------------------------------------------------------------
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
@@ -83,6 +92,7 @@ Panel {
     ignoreUnknownSignals: true
     function onPanelRequest(stat, action) {
       if (stat !== "" && stat !== root.stat) return
+      if (!root.present) return
       if (action === "open") root.open()
       else if (action === "close") root.close()
       else root.toggle()
@@ -111,6 +121,7 @@ Panel {
     if (!service) return -1
     switch (stat) {
     case "gpu": return service.gpuPercent
+    case "egpu": return service.egpu ? service.egpu.gpuPercent : -1
     case "temperature": return service.tempC
     case "memory": return service.memPercent
     case "fan": return service.fanRpm
@@ -215,8 +226,8 @@ Panel {
   readonly property int contentLength: Style.bar.iconCanvas + meterGap + meterThickness
   readonly property int slotLength: contentLength + pillPadding * 2
 
-  implicitWidth: vertical ? (bar ? bar.barSize : Style.bar.sizeVertical) : slotLength
-  implicitHeight: vertical ? slotLength : (bar ? bar.barSize : Style.bar.sizeHorizontal)
+  implicitWidth: !present ? 0 : vertical ? (bar ? bar.barSize : Style.bar.sizeVertical) : slotLength
+  implicitHeight: !present ? 0 : vertical ? slotLength : (bar ? bar.barSize : Style.bar.sizeHorizontal)
 
   Component.onDestruction: {
     if (usedService) {
@@ -256,8 +267,11 @@ Panel {
   property string pendingStat: ""
 
   function statOnBar(s) { return statsOnBar.indexOf(s) !== -1 }
-  // The last pill stays: it is the only way back into this menu.
-  function statLocked(s) { return statOnBar(s) && statsOnBar.length <= 1 }
+  // The last pill stays: it is the only way back into this menu. The eGPU's
+  // doesn't count, since it hides itself.
+  function statLocked(s) {
+    return s !== "egpu" && statOnBar(s) && statsOnBar.filter(function(x) { return x !== "egpu" }).length <= 1
+  }
 
   function togglePill(s) {
     if (pendingStat !== "" || statLocked(s)) return
@@ -391,7 +405,8 @@ Panel {
           required property string modelData
           width: menuColumn.width
           label: Model.statDef(modelData).title
-          description: root.statLocked(modelData) ? "The last pill stays on the bar" : ""
+          description: root.statLocked(modelData) ? "The last pill stays on the bar"
+            : modelData === "egpu" ? "Shown while an eGPU is connected" : ""
           checked: root.pendingStat === modelData ? !root.statOnBar(modelData) : root.statOnBar(modelData)
           opacity: root.statLocked(modelData) ? 0.6 : 1
           foreground: root.foreground
@@ -674,21 +689,21 @@ Panel {
 
           // ---------- GPU ----------
           Row {
-            visible: root.stat === "gpu"
+            visible: root.isGpu
             width: parent.width
             spacing: Style.space(20)
 
             Column {
               width: (parent.width - parent.spacing) / 2
               spacing: Style.spacing.labelGap
-              InfoPair { label: "Clock"; value: root.service ? Model.formatMhz(root.service.gpuClockMhz) : "—" }
+              InfoPair { label: "Clock"; value: root.gpuData ? Model.formatMhz(root.gpuData.gpuClockMhz) : "—" }
               InfoPair {
                 label: "Temp"
-                value: root.service && root.service.gpuTempC >= 0 ? root.service.gpuTempC + "°C" : "—"
+                value: root.gpuData && root.gpuData.gpuTempC >= 0 ? root.gpuData.gpuTempC + "°C" : "—"
               }
               InfoPair {
                 label: "Video"
-                value: root.service && root.service.gpuVideoPercent >= 0 ? root.service.gpuVideoPercent + "%" : "—"
+                value: root.gpuData && root.gpuData.gpuVideoPercent >= 0 ? root.gpuData.gpuVideoPercent + "%" : "—"
               }
             }
 
@@ -698,19 +713,19 @@ Panel {
               // On an APU the only power sensor is PPT, the whole package, so
               // say that rather than passing it off as the GPU's own draw.
               InfoPair {
-                label: root.service && root.service.gpuPowerLabel === "PPT" ? "Package" : "Power"
-                value: root.service ? Model.formatWatts(root.service.gpuPowerW) : "—"
+                label: root.gpuData && root.gpuData.gpuPowerLabel === "PPT" ? "Package" : "Power"
+                value: root.gpuData ? Model.formatWatts(root.gpuData.gpuPowerW) : "—"
               }
-              InfoPair { label: "Device"; value: root.service && root.service.gpuCard !== "" ? root.service.gpuCard : "—" }
-              InfoPair { label: "Driver"; value: root.service && root.service.gpuDriver !== "" ? root.service.gpuDriver : "—" }
+              InfoPair { label: "Device"; value: root.gpuData && root.gpuData.gpuCard !== "" ? root.gpuData.gpuCard : "—" }
+              InfoPair { label: "Driver"; value: root.gpuData && root.gpuData.gpuDriver !== "" ? root.gpuData.gpuDriver : "—" }
             }
           }
 
           Column {
             // amdgpu reports VRAM and GTT; Intel reports the shared system
             // memory its clients hold. Qualcomm reports neither.
-            visible: root.stat === "gpu" && !!root.service
-              && (root.service.gpuVramTotal > 0 || root.service.gpuGttTotal > 0)
+            visible: root.isGpu && !!root.gpuData
+              && (root.gpuData.gpuVramTotal > 0 || root.gpuData.gpuGttTotal > 0)
             width: parent.width
             spacing: Style.space(8)
 
@@ -725,9 +740,9 @@ Panel {
             // VRAM is the dedicated carve-out; GTT is system RAM the GPU has
             // mapped. On an APU most of the model weights live in GTT.
             Repeater {
-              model: root.service ? [
-                { "label": "VRAM", "used": root.service.gpuVramUsed, "total": root.service.gpuVramTotal },
-                { "label": "Shared", "used": root.service.gpuGttUsed, "total": root.service.gpuGttTotal }
+              model: root.gpuData ? [
+                { "label": "VRAM", "used": root.gpuData.gpuVramUsed, "total": root.gpuData.gpuVramTotal },
+                { "label": "Shared", "used": root.gpuData.gpuGttUsed, "total": root.gpuData.gpuGttTotal }
               ] : []
 
               Row {
@@ -768,7 +783,7 @@ Panel {
           }
 
           Text {
-            visible: root.stat === "gpu" && (!root.service || root.service.gpuDevice === "")
+            visible: root.stat === "gpu" && (!root.gpuData || root.gpuData.gpuDevice === "")
             width: parent.width
             wrapMode: Text.WordWrap
             text: "No supported GPU found. Sysmon reads AMD (amdgpu), Intel (i915, xe) and Qualcomm (msm) GPUs; NVIDIA's driver reports no GPU load."
@@ -798,6 +813,44 @@ Panel {
               spacing: Style.spacing.labelGap
               InfoPair { label: "Warns at"; value: Math.round(root.warnRatio * root.fullScale) + "°C" }
               InfoPair { label: "Critical at"; value: Math.round(root.critRatio * root.fullScale) + "°C" }
+            }
+          }
+
+          Column {
+            visible: root.stat === "temperature" && !!root.service && root.service.sensors.length > 0
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSeparator { foreground: root.foreground }
+
+            PanelSectionHeader {
+              text: "OTHER SENSORS"
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+            }
+
+            Grid {
+              id: sensorGrid
+              width: parent.width
+              columns: 2
+              columnSpacing: Style.space(20)
+              rowSpacing: Style.spacing.labelGap
+
+              Repeater {
+                model: root.service ? root.service.sensors : []
+
+                Item {
+                  required property var modelData
+                  width: (sensorGrid.width - sensorGrid.columnSpacing) / 2
+                  implicitHeight: sensorPair.implicitHeight
+
+                  InfoPair {
+                    id: sensorPair
+                    label: modelData.label
+                    value: modelData.tempC >= 0 ? modelData.tempC + "°C" : "—"
+                  }
+                }
+              }
             }
           }
 

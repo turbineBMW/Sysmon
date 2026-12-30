@@ -7,6 +7,7 @@
 # "<key> <value...>" line per fact:
 #
 #   temp <path>
+#   sensor <path> <label...>                             (other temperatures)
 #   cpupower <gpu_metrics file>                          (AMD APUs only)
 #   fan <path> <label...>
 #   diskfs <pct> <usedKb> <freeKb> <totalKb> <device> <mount>
@@ -14,6 +15,8 @@
 #   gpusensors <temp file|-> <power file|-> <clock file|-> <hz|mhz> <power label...>
 #   gpuenergy <energy_uj file> <max_energy_range_uj>     (Intel only)
 #   gpumemtotal <bytes>                                  (Intel only)
+#   egpu <device dir> <card> <driver> sysfs              (external amdgpu only)
+#   egpusensors <temp file|-> <power file|-> <clock file|-> <hz> <power label...>
 #
 # Ported from willshell's system-monitor-slow / system-monitor-temp-path.
 
@@ -120,6 +123,56 @@ find_temp_path() {
 temp_path=$(find_temp_path)
 [ -n "$temp_path" ] && echo "temp $temp_path"
 
+# Other temperatures, for the open temperature card. Only drivers known to be
+# safe to read are listed, by name and label: opening the value itself can wake
+# hardware (see asleep). The GPUs have their own cards, and coretemp's per-core
+# readings only repeat the package. Sensors with a known meaning go first.
+#
+# The Surface's embedded controller labels its sensors by position (I_RTS2,
+# I_VTS1). What they measure differs per model, so only the one checked gets
+# plain names; the others keep the controller's.
+read_attr "$sysfs_root/class/dmi/id/product_name"
+product=$attr
+known= board= ssds=0
+for d in "$sysfs_root"/class/hwmon/hwmon*; do
+  read_attr "$d/name" || continue
+  case "$attr" in
+    surface_thermal)
+      for f in "$d"/temp*_input; do
+        [ -r "$f" ] && read_attr "${f%_input}_label" || continue
+        label=${attr#I_}
+        case "$product:$label" in
+          "Surface Pro for Business 13in 12th Ed Intel:VTS1") plain="1 Skin" ;;
+          "Surface Pro for Business 13in 12th Ed Intel:RTS2") plain="2 Charger" ;;
+          "Surface Pro for Business 13in 12th Ed Intel:RTS5") plain="3 Battery" ;;
+          *) plain= ;;
+        esac
+        if [ -n "$plain" ]; then
+          known="${known}$plain $f
+"
+        else
+          board="${board}$label $f
+"
+        fi
+      done ;;
+    nvme)
+      # temp1 is the composite; the rest are optional sensors behind it.
+      [ -r "$d/temp1_input" ] && ! asleep "$d" || continue
+      ssds=$((ssds + 1))
+      n=; [ "$ssds" -gt 1 ] && n="_$ssds"
+      known="${known}4 SSD$n $d/temp1_input
+" ;;
+    iwlwifi*)
+      [ -r "$d/temp1_input" ] && known="${known}5 Wi-Fi $d/temp1_input
+" ;;
+  esac
+done
+printf '%s' "$known" | sort | while read -r _ label f; do
+  case $label in SSD_*) label="SSD ${label#SSD_}" ;; esac
+  echo "sensor $f $label"
+done
+printf '%s' "$board" | sort | while read -r label f; do echo "sensor $f $label"; done
+
 # Power of the CPU cores alone. RAPL is root-only, and on AMD its "core" domain
 # counts a single core, but recent APUs total their cores in amdgpu's
 # world-readable gpu_metrics table, format 3.0. Reading that table can wake a
@@ -135,8 +188,16 @@ for h in "$sysfs_root"/class/drm/card[0-9]*/device/hwmon/hwmon*; do
   break
 done
 
+# Whether a device sits behind an external port such as Thunderbolt. The kernel
+# marks everything on the far side of one "removable".
+external() {
+  read_attr "$1/removable" && [ "$attr" = removable ]
+}
+
 # Label comes from fanN_label when the driver provides one, else
-# "<hwmon name> fanN".
+# "<hwmon name> fanN". An eGPU's fans go last: the pill shows the first one
+# spinning, which should be the computer's own.
+egpu_fans=
 for f in "$sysfs_root"/class/hwmon/hwmon*/fan*_input; do
   [ -r "$f" ] || continue
   dir=${f%/*}
@@ -149,15 +210,26 @@ for f in "$sysfs_root"/class/hwmon/hwmon*/fan*_input; do
     hname=$attr
     label="${hname:-hwmon} $idx"
   fi
-  echo "fan $f $label"
+  if external "$dir/device"; then
+    egpu_fans="${egpu_fans}fan $f eGPU ${label#amdgpu }
+"
+  else
+    echo "fan $f $label"
+  fi
 done
+printf '%s' "$egpu_fans"
 
 # The GPU. amdgpu reports its own busy percentage (gpu_busy_percent), so an
 # AMD card wins. Intel (i915, xe) and Qualcomm (msm) report busy time per
 # client in DRM fdinfo instead, which scripts/sysmon-gpu-busy adds up; the
 # source field says which reader Service.qml starts. NVIDIA's driver has
 # neither, so it gets no reading.
+#
+# An external amdgpu card is reported on its own as "egpu", so plugging one in
+# doesn't take over the built-in GPU's pill. It counts as the GPU only when
+# there is no other.
 amd_card=
+egpu_card=
 fd_card=
 for d in "$sysfs_root"/class/drm/card[0-9]*; do
   case ${d##*/} in *-*) continue ;; esac
@@ -165,7 +237,11 @@ for d in "$sysfs_root"/class/drm/card[0-9]*; do
   driver=$(readlink "$d/device/driver" 2>/dev/null)
   driver=${driver##*/}
   if [ -r "$d/device/gpu_busy_percent" ]; then
-    [ -n "$amd_card" ] || { amd_card=$d; amd_driver=$driver; }
+    if external "$d/device"; then
+      [ -n "$egpu_card" ] || { egpu_card=$d; egpu_driver=$driver; }
+    else
+      [ -n "$amd_card" ] || { amd_card=$d; amd_driver=$driver; }
+    fi
   else
     case $driver in
       i915|xe|msm*) [ -n "$fd_card" ] || { fd_card=$d; fd_driver=$driver; } ;;
@@ -214,6 +290,14 @@ read_hwmon() {
     break
   done
 }
+
+if [ -n "$egpu_card" ]; then
+  echo "egpu $egpu_card/device ${egpu_card##*/} ${egpu_driver:-amdgpu} sysfs"
+  read_hwmon "$egpu_card/device"
+  echo "egpusensors $temp $power $clock $unit $plabel"
+  temp=- power=- clock=- unit=hz plabel=power
+  if [ -z "$amd_card$fd_card" ]; then amd_card=$egpu_card; amd_driver=$egpu_driver; fi
+fi
 
 if [ -n "$amd_card" ]; then
   d=$amd_card
